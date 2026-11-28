@@ -359,7 +359,11 @@ async function main(): Promise<void> {
     stdin.pipe(ttyInput)
     stdout.write('\x1b[?2004h')
   }
-  const terminal = createInterface({ input: inputStream, output: stdout, terminal: stdin.isTTY })
+  const terminal = createInterface({
+    input: inputStream, output: stdout, terminal: stdin.isTTY,
+    completer: (line: string): [string[], string] => /^\.[^\s]*$/.test(line)
+      ? [[...dotCommands].filter(command => command.startsWith(line)).sort(), line] : [[], line]
+  })
   inputStream.on('clipboard-image', () => {
     try { activeGateway() } catch (error) {
       stdout.write(`\n${error instanceof Error ? error.message : String(error)}\n`)

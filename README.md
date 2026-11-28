@@ -48,6 +48,8 @@ Type a message at the prompt to send it to the active gateway. `.model` lists th
 
 Use the up and down arrow keys to browse previous entries, including messages and commands, during the current app run. History starts fresh when the app is relaunched.
 
+Press Tab while typing a dot command to complete it. If several commands match, press Tab again to see the choices.
+
 Use your terminal's normal copy and paste shortcuts. In terminals that support bracketed paste, a multi-line text paste appears as a placeholder in the prompt and is sent as one message with its line breaks intact when you press Enter.
 
 Use `.attach <local path>` to queue a file or image, then send a message to upload it to the active gateway and session. `.attachments` lists the queue; `.detach <number>` or `.detach all` removes items. Each attachment can be up to 10 MiB. Queues are kept in memory separately for each gateway, profile, and session; they clear once the gateway accepts the message. To attach a clipboard PNG, use `.paste` or Ctrl+V. Clipboard image access requires macOS or Linux with `wl-paste` (Wayland) or `xclip` (X11). If a terminal intercepts the shortcut or the clipboard contains a file, use `.attach` with its local path. Gateway and model support for attachments varies by version and model.
