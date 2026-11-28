@@ -1,0 +1,35 @@
+import { readFile, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+
+const codes: Record<string, number> = {
+  black: 30, red: 31, green: 32, yellow: 33, blue: 34, magenta: 35, cyan: 36, white: 37,
+  brightBlack: 90, brightRed: 91, brightGreen: 92, brightYellow: 93, brightBlue: 94,
+  brightMagenta: 95, brightCyan: 96, brightWhite: 97
+}
+const defaults = { sessionTitle: 'magenta', command: 'green', heading: 'cyan', heading1: 'brightCyan',
+  markdownCode: 'yellow', markdownLink: 'blue', markdownQuote: 'brightBlack' }
+
+export type Colors = Record<keyof typeof defaults, (text: string) => string>
+export async function loadColors(dataDir: string, enabled: boolean): Promise<Colors> {
+  const path = join(dataDir, 'config.json')
+  try {
+    await writeFile(path, `${JSON.stringify({ colors: defaults }, null, 2)}\n`, { flag: 'wx', mode: 0o600 })
+  } catch (error) {
+    if (!(error && typeof error === 'object' && 'code' in error && error.code === 'EEXIST')) throw error
+  }
+  const config: unknown = JSON.parse(await readFile(path, 'utf8'))
+  if (!config || typeof config !== 'object' || Array.isArray(config)) throw new Error(`Invalid config file: ${path}`)
+  const colors = 'colors' in config ? config.colors : {}
+  if (!colors || typeof colors !== 'object' || Array.isArray(colors)) throw new Error(`Invalid colors in ${path}`)
+  const configured = colors as Record<string, unknown>
+  function color(key: keyof typeof defaults): (text: string) => string {
+    const value = key in configured ? configured[key] : defaults[key]
+    if (typeof value !== 'string' || (value !== 'none' && !Object.hasOwn(codes, value))) {
+      throw new Error(`Invalid color for ${key} in ${path}.`)
+    }
+    return text => enabled && value !== 'none' ? `\x1b[${codes[value]}m${text}\x1b[39m` : text
+  }
+  return { sessionTitle: color('sessionTitle'), command: color('command'), heading: color('heading'),
+    heading1: color('heading1'), markdownCode: color('markdownCode'), markdownLink: color('markdownLink'),
+    markdownQuote: color('markdownQuote') }
+}

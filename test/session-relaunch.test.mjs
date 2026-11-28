@@ -190,6 +190,9 @@ test('gateway listing and profile selection persist without mixing conversations
       } else if (request.method === 'prompt.submit') {
         assert.equal(request.params.profile ?? 'primary', conversation().profile)
         reply({ status: 'streaming' })
+        for (const [type, payload] of [['reasoning.delta', { text: 'considering' }], ['tool.start', { name: 'skill', args_text: 'research' }]]) {
+          socket.send(JSON.stringify({ jsonrpc: '2.0', method: 'event', params: { type, session_id: runtimeId, payload } }))
+        }
         socket.send(JSON.stringify({ jsonrpc: '2.0', method: 'event', params: {
           type: 'message.complete', session_id: runtimeId, payload: { text: 'OK', status: 'complete' }
         } }))
@@ -212,6 +215,10 @@ test('gateway listing and profile selection persist without mixing conversations
     assert.match(second, /Model: mock:work-model/)
     assert.equal(calls.filter(call => call.method === 'session.create').length, 2)
     assert.equal(calls.filter(call => call.method === 'session.resume').length, 2)
+    const activity = await runClient(dataDir, 'Hermes Thin', 'first\n.activity off\nsecond\n.activity on\nthird\n.exit\n')
+    assert.equal((activity.match(/\[Reasoning\] considering/g) ?? []).length, 2)
+    assert.equal((activity.match(/\[tool.start\] name: skill \| args_text: research/g) ?? []).length, 2)
+    assert.equal((activity.match(/OK/g) ?? []).length, 3)
     const switched = await runClient(dataDir, 'custom', '.profile primary\n.session\nhello\n.exit\n')
     assert.match(switched, /\* Hermes Thin/)
     assert.match(switched, /Resumed Hermes session \(2 messages\)/)

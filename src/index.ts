@@ -1,10 +1,15 @@
 #!/usr/bin/env node
-import { createInterface } from 'node:readline'
+import { clearScreenDown, createInterface, cursorTo, moveCursor } from 'node:readline'
 import { stdin, stdout, stderr } from 'node:process'
 import { parseArgs } from './cli.js'
 import { createStorage, gatewaySessionKey, type SavedGateway } from './storage.js'
 import { browserLogin, detectSignIn, refreshNativeAuth, verifyNativeAuth, type NativeAuth } from './auth.js'
-import { GatewayClient, type ModelOptions } from './gateway.js'
+import { GatewayClient, type GatewayEvent, type ModelOptions } from './gateway.js'
+import { loadColors } from './colors.js'
+import { createMarkdownRenderer } from './markdown.js'
+
+const dotCommands = new Set(['.help', '.login', '.logout', '.use', '.profile', '.session', '.model', '.activity', '.exit'])
+const colorEnabled = Boolean(stdout.isTTY && process.env.TERM !== 'dumb' && !('NO_COLOR' in process.env))
 
 function gatewayUrl(raw: string): string {
   const url = new URL(raw)
@@ -51,6 +56,12 @@ async function main(): Promise<void> {
   }
   const storage = createStorage(options.configPath)
   await storage.initialize()
+  const colors = await loadColors(storage.dataDir, colorEnabled)
+  const renderMarkdown = createMarkdownRenderer(colors, colorEnabled)
+  function colorCommand(line: string): string {
+    return line.replace(/^(\s*)(\.\S+)/, (match, leading: string, command: string) =>
+      dotCommands.has(command) ? `${leading}${colors.command(command)}` : match)
+  }
   let session = await storage.openSession(options.sessionName)
   let gateways = await storage.loadGateways()
   const auths = await storage.loadAuths()
@@ -77,10 +88,11 @@ async function main(): Promise<void> {
   let promptName = session.gatewayTitles?.[activeSessionKey() ?? ''] ?? session.name
   const terminalState: { current?: ReturnType<typeof createInterface> } = {}
   let titleUpdate = Promise.resolve()
+  let showActivity = true
 
   function refreshPrompt(): void {
     promptName = session.gatewayTitles?.[activeSessionKey() ?? ''] ?? session.name
-    terminalState.current?.setPrompt(`${promptName}>`)
+    terminalState.current?.setPrompt(`${colors.sessionTitle(promptName)}>`)
   }
 
   function rememberTitle(sessionKey: string, rawTitle: string): Promise<void> {
@@ -189,14 +201,57 @@ async function main(): Promise<void> {
 
   async function sendChat(connected: GatewayClient, id: string, text: string): Promise<void> {
     let streamed = false
+    let answer = ''
+    let openLine = false
+    let streamKind = ''
+    let reasoning = ''
+    function lineBreak(): void {
+      if (openLine) stdout.write('\n')
+      openLine = false
+      streamKind = ''
+    }
+    function activity(event: GatewayEvent): void {
+      if (!showActivity) return
+      const payload = event.payload ?? {}
+      const value = (key: string): string => typeof payload[key] === 'string' ? payload[key] as string : ''
+      if (event.type === 'reasoning.delta' || event.type === 'thinking.delta' || event.type === 'subagent.thinking') {
+        const content = value('text')
+        if (!content) return
+        if (event.type === 'reasoning.delta') reasoning += content
+        if (streamKind !== event.type) {
+          lineBreak()
+          stdout.write(`[${event.type === 'reasoning.delta' ? 'Reasoning' : event.type === 'thinking.delta' ? 'Thinking' : 'Subagent thinking'}] `)
+          streamKind = event.type
+        }
+        stdout.write(content)
+        openLine = !content.endsWith('\n')
+        return
+      }
+      if (event.type === 'reasoning.available') {
+        const content = value('text')
+        if (!content || content === reasoning) return
+        lineBreak()
+        stdout.write(`[Reasoning] ${content}\n`)
+        return
+      }
+      lineBreak()
+      const details = Object.entries(payload).filter(([, value]) => value !== undefined && value !== null)
+        .map(([key, value]) => `${key}: ${typeof value === 'string' ? value : JSON.stringify(value)}`).join(' | ')
+      stdout.write(`[${event.type}]${details ? ` ${details}` : ''}\n`)
+    }
     try {
-      const response = await connected.submit(id, text, delta => { stdout.write(delta); streamed = true })
-      if (!streamed && response.text) stdout.write(response.text)
-      if (streamed || response.text) stdout.write('\n')
+      const response = await connected.submit(id, text, delta => {
+        answer += delta
+        streamed = true
+      }, activity)
+      if (!streamed && response.text) answer = response.text
+      lineBreak()
+      if (answer) stdout.write(`${renderMarkdown(answer)}\n`)
       if (response.error) stdout.write(`Gateway error: ${response.error}\n`)
       else if (response.status && response.status !== 'complete') stdout.write(`Gateway status: ${response.status}\n`)
     } catch (error) {
-      if (streamed) stdout.write('\n')
+      lineBreak()
+      if (answer) stdout.write(`${renderMarkdown(answer)}\n`)
       throw error
     }
   }
@@ -246,6 +301,28 @@ async function main(): Promise<void> {
   const terminal = createInterface({ input: stdin, output: stdout, terminal: stdin.isTTY })
   terminalState.current = terminal
   refreshPrompt()
+  if (stdin.isTTY && colorEnabled) {
+    let closed = false
+    terminal.once('close', () => { closed = true })
+    stdin.on('keypress', (_character, key: { name?: string }) => {
+      if (key?.name === 'return' || key?.name === 'enter' || key?.name === 'escape') return
+      queueMicrotask(() => {
+        if (closed) return
+        const position = terminal.getCursorPos()
+        const mutableTerminal = terminal as unknown as { cursor: number }
+        const cursor = mutableTerminal.cursor
+        mutableTerminal.cursor = terminal.line.length
+        const end = terminal.getCursorPos()
+        mutableTerminal.cursor = cursor
+        if (position.rows) moveCursor(stdout, 0, -position.rows)
+        cursorTo(stdout, 0)
+        clearScreenDown(stdout)
+        stdout.write(`${colors.sessionTitle(promptName)}>${colorCommand(terminal.line)}`)
+        if (end.rows !== position.rows) moveCursor(stdout, 0, position.rows - end.rows)
+        cursorTo(stdout, position.cols)
+      })
+    })
+  }
   if (stdin.isTTY) terminal.prompt()
 
   for await (const line of terminal) {
@@ -257,8 +334,14 @@ async function main(): Promise<void> {
         case '':
           break
         case '.help':
-          stdout.write('.login                  List saved gateways (* marks active)\n.login <url>            Add gateway using its host as the name\n.login <name> <url>     Add a named gateway\n.login <saved-name>     Reauthenticate a saved gateway\n.logout <name>          Forget one gateway\n.use <name>             Select gateway for chat\n.profile                List profiles on the active gateway\n.profile <name>         Select a profile\n.session                List saved sessions on this gateway and profile\n.session <name>         Switch to or create a session\n.model                  Show the current model\n.model <name>           Switch this session to a model\n.exit                   Exit\n/name [args]            Run a Hermes slash command\n')
+          stdout.write('.help                   Show commands\n.login                  List saved gateways (* marks active)\n.login <url>            Add gateway using its host as the name\n.login <name> <url>     Add a named gateway\n.login <saved-name>     Reauthenticate a saved gateway\n.logout <name>          Forget one gateway\n.use <name>             Select gateway for chat\n.profile                List profiles on the active gateway\n.profile <name>         Select a profile\n.session                List saved sessions on this gateway and profile\n.session <name>         Switch to or create a session\n.model                  Show the current model\n.model <name>           Switch this session to a model\n.activity [on|off]      Toggle reasoning and tool activity\n.exit                   Exit\n/name [args]            Run a Hermes slash command\n'.split('\n').map(colorCommand).join('\n'))
           break
+        case '.activity': {
+          if (args.length > 1 || (args.length === 1 && !['on', 'off'].includes(args[0]))) throw new Error('Usage: .activity [on|off]')
+          showActivity = args.length ? args[0] === 'on' : !showActivity
+          stdout.write(`Activity ${showActivity ? 'on' : 'off'}.\n`)
+          break
+        }
         case '.login': {
           if (args.length === 0) {
             if (!gateways.length) stdout.write('No saved gateways.\n')

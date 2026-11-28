@@ -352,7 +352,7 @@ export class GatewayClient {
     return result as SlashResult
   }
 
-  async submit(sessionId: string, text: string, onDelta: (text: string) => void): Promise<{ text?: string; status?: string; error?: string }> {
+  async submit(sessionId: string, text: string, onDelta: (text: string) => void, onActivity?: (event: GatewayEvent) => void): Promise<{ text?: string; status?: string; error?: string }> {
     let received = false
     let resolveDone!: (value: { text?: string; status?: string; error?: string }) => void
     let rejectDone!: (error: Error) => void
@@ -361,6 +361,7 @@ export class GatewayClient {
     const off = this.onEvent(event => {
       if (event.type === 'connection.closed') { rejectDone(new Error('Gateway disconnected during the response.')); return }
       if (event.session_id !== sessionId) return
+      if (/^(thinking\.|reasoning\.|tool\.|skill\.|subagent\.)/.test(event.type) || event.type === 'status.update') onActivity?.(event)
       if (event.type === 'message.delta' && typeof event.payload?.text === 'string') {
         received = true
         onDelta(event.payload.text)
