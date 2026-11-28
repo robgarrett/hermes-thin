@@ -15,6 +15,7 @@ test('renders Markdown with configurable colors and readable plain output', asyn
     assert.match(output, /\x1b\[31mTitle/)
     assert.match(output, /\x1b\[32mconst x = 1/)
     assert.match(output, /https:\/\/example\.com/)
+    assert.match(output, /\x1b\]8;;https:\/\/example\.com\//)
     const plain = createMarkdownRenderer(await loadColors(dir, false), false)(input)
     assert.doesNotMatch(plain, /\x1b/)
     assert.match(plain, /Title/)

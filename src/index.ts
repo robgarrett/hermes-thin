@@ -1,14 +1,19 @@
 #!/usr/bin/env node
 import { clearScreenDown, createInterface, cursorTo, moveCursor } from 'node:readline'
 import { stdin, stdout, stderr } from 'node:process'
+import { homedir } from 'node:os'
 import { parseArgs } from './cli.js'
 import { createStorage, gatewaySessionKey, type SavedGateway } from './storage.js'
 import { browserLogin, detectSignIn, refreshNativeAuth, verifyNativeAuth, type NativeAuth } from './auth.js'
 import { GatewayClient, type GatewayEvent, type ModelOptions } from './gateway.js'
 import { loadColors } from './colors.js'
 import { createMarkdownRenderer } from './markdown.js'
+import { createStatusReporter } from './status.js'
+import { downloadRemoteFile, openUrl, readRemoteText, remoteFileLink, terminalLink } from './open.js'
+import { createPasteInput } from './paste.js'
+import { attachFile, clipboardImage, type Attachment } from './attachments.js'
 
-const dotCommands = new Set(['.help', '.login', '.logout', '.use', '.profile', '.session', '.model', '.activity', '.exit'])
+const dotCommands = new Set(['.help', '.login', '.logout', '.use', '.profile', '.session', '.model', '.activity', '.open', '.file', '.download', '.link', '.attach', '.attachments', '.detach', '.paste', '.exit'])
 const colorEnabled = Boolean(stdout.isTTY && process.env.TERM !== 'dumb' && !('NO_COLOR' in process.env))
 
 function gatewayUrl(raw: string): string {
@@ -58,6 +63,7 @@ async function main(): Promise<void> {
   await storage.initialize()
   const colors = await loadColors(storage.dataDir, colorEnabled)
   const renderMarkdown = createMarkdownRenderer(colors, colorEnabled)
+  const statusReporter = createStatusReporter(stdout)
   function colorCommand(line: string): string {
     return line.replace(/^(\s*)(\.\S+)/, (match, leading: string, command: string) =>
       dotCommands.has(command) ? `${leading}${colors.command(command)}` : match)
@@ -89,6 +95,11 @@ async function main(): Promise<void> {
   const terminalState: { current?: ReturnType<typeof createInterface> } = {}
   let titleUpdate = Promise.resolve()
   let showActivity = true
+  const attachmentQueues = new Map<string, Attachment[]>()
+  function queueKey(): string { return JSON.stringify([activeSessionKey(), session.name]) }
+  function queueAttachment(item: Attachment, key = queueKey()): void {
+    attachmentQueues.set(key, [...(attachmentQueues.get(key) ?? []), item])
+  }
 
   function refreshPrompt(): void {
     promptName = session.gatewayTitles?.[activeSessionKey() ?? ''] ?? session.name
@@ -152,6 +163,22 @@ async function main(): Promise<void> {
     return next
   }
 
+  async function fileHeaders(gateway: SavedGateway): Promise<Record<string, string>> {
+    if (gateway.mode === 'token') {
+      const token = tokenFor(gateway.name)
+      if (!token) throw new Error(`Session token missing for ${gateway.name}.`)
+      return { 'X-Hermes-Session-Token': token }
+    }
+    let auth = auths[gateway.url]
+    if (!auth) throw new Error(`Sign in to ${gateway.name} with .login ${gateway.name}.`)
+    if (auth.expiresAt <= Date.now() / 1000 + 60) {
+      auth = await refreshNativeAuth(auth)
+      auths[gateway.url] = auth
+      await storage.saveAuths(auths)
+    }
+    return { Authorization: `Bearer ${auth.accessToken}` }
+  }
+
   async function remoteSession(gateway: SavedGateway, connected: GatewayClient): Promise<string> {
     const key = gatewaySessionKey(gateway)
     const saved = session.gatewaySessions?.[key]
@@ -199,7 +226,18 @@ async function main(): Promise<void> {
     throw new Error(`Unknown model: ${requested}. Use .model <provider>:<model> with an available model.`)
   }
 
-  async function sendChat(connected: GatewayClient, id: string, text: string): Promise<void> {
+  async function sendChat(connected: GatewayClient, id: string, text: string, key = queueKey()): Promise<void> {
+    const queued = attachmentQueues.get(key) ?? []
+    const staged = await connected.stageAttachments(id, queued)
+    const submitText = [text, ...staged.refs].filter(Boolean).join('\n')
+    let cleared = false
+    function clearSubmitted(): void {
+      if (cleared) return
+      cleared = true
+      const remaining = (attachmentQueues.get(key) ?? []).filter(item => !queued.includes(item))
+      if (remaining.length) attachmentQueues.set(key, remaining)
+      else attachmentQueues.delete(key)
+    }
     let streamed = false
     let answer = ''
     let openLine = false
@@ -240,14 +278,27 @@ async function main(): Promise<void> {
       stdout.write(`[${event.type}]${details ? ` ${details}` : ''}\n`)
     }
     try {
-      const response = await connected.submit(id, text, delta => {
+      const response = await connected.submit(id, submitText, delta => {
         answer += delta
         streamed = true
-      }, activity)
+      }, activity, staged.images, clearSubmitted)
       if (!streamed && response.text) answer = response.text
       lineBreak()
-      if (answer) stdout.write(`${renderMarkdown(answer)}\n`)
-      if (response.error) stdout.write(`Gateway error: ${response.error}\n`)
+      if (answer) {
+        stdout.write(`${renderMarkdown(answer)}\n`)
+        if (stdout.isTTY) {
+          const paths = [...new Set([...answer.matchAll(/MEDIA:(?:"([^"\n]+)"|'([^'\n]+)'|([^\s<>`]+))/g)]
+            .map(match => match[1] ?? match[2] ?? match[3]))].slice(0, 5)
+          for (const path of paths) {
+            try {
+              const gateway = activeGateway()
+              const url = await remoteFileLink(gateway.url, path, await fileHeaders(gateway), gateway.profile, id)
+              stdout.write(`Browser download: ${terminalLink(url, path)} (expires in about 60 seconds)\n`)
+            } catch { stdout.write(`Browser link unavailable for ${path.replace(/\p{Cc}/gu, '')}; use .download or .link.\n`) }
+          }
+        }
+      }
+      if (response.error) throw new Error(`Gateway error: ${response.error}`)
       else if (response.status && response.status !== 'complete') stdout.write(`Gateway status: ${response.status}\n`)
     } catch (error) {
       lineBreak()
@@ -298,13 +349,43 @@ async function main(): Promise<void> {
       stdout.write(`Could not resume Hermes session: ${error instanceof Error ? error.message : String(error)}\n`)
     }
   }
-  const terminal = createInterface({ input: stdin, output: stdout, terminal: stdin.isTTY })
+  const pasteInput = stdin.isTTY ? createPasteInput() : undefined
+  const inputStream = pasteInput?.stream ?? stdin
+  if (pasteInput) {
+    const ttyInput = pasteInput.stream as typeof pasteInput.stream & { isTTY: boolean; setRawMode: (mode: boolean) => void }
+    ttyInput.isTTY = true
+    ttyInput.setRawMode = mode => { stdin.setRawMode(mode) }
+    stdin.pipe(ttyInput)
+    stdout.write('\x1b[?2004h')
+  }
+  const terminal = createInterface({ input: inputStream, output: stdout, terminal: stdin.isTTY })
+  inputStream.on('clipboard-image', () => {
+    try { activeGateway() } catch (error) {
+      stdout.write(`\n${error instanceof Error ? error.message : String(error)}\n`)
+      terminal.prompt(true)
+      return
+    }
+    const key = queueKey()
+    void clipboardImage().then(item => {
+      queueAttachment(item, key)
+      stdout.write(`\nQueued attachment: ${item.name}\n`)
+      terminal.prompt(true)
+    }, error => {
+      stdout.write(`\n${error instanceof Error ? error.message : String(error)}\n`)
+      terminal.prompt(true)
+    })
+  })
+  terminal.once('close', () => {
+    if (pasteInput) { stdout.write('\x1b[?2004l'); stdin.unpipe(pasteInput.stream) }
+    void statusReporter.close()
+  })
   terminalState.current = terminal
   refreshPrompt()
+  statusReporter.report('idle', promptName)
   if (stdin.isTTY && colorEnabled) {
     let closed = false
     terminal.once('close', () => { closed = true })
-    stdin.on('keypress', (_character, key: { name?: string }) => {
+    inputStream.on('keypress', (_character, key: { name?: string }) => {
       if (key?.name === 'return' || key?.name === 'enter' || key?.name === 'escape') return
       queueMicrotask(() => {
         if (closed) return
@@ -326,7 +407,7 @@ async function main(): Promise<void> {
   if (stdin.isTTY) terminal.prompt()
 
   for await (const line of terminal) {
-    const input = line.trim()
+    const input = (pasteInput?.expand(line) ?? line).trim()
     const [command, ...args] = input.split(/\s+/)
 
     try {
@@ -334,8 +415,94 @@ async function main(): Promise<void> {
         case '':
           break
         case '.help':
-          stdout.write('.help                   Show commands\n.login                  List saved gateways (* marks active)\n.login <url>            Add gateway using its host as the name\n.login <name> <url>     Add a named gateway\n.login <saved-name>     Reauthenticate a saved gateway\n.logout <name>          Forget one gateway\n.use <name>             Select gateway for chat\n.profile                List profiles on the active gateway\n.profile <name>         Select a profile\n.session                List saved sessions on this gateway and profile\n.session <name>         Switch to or create a session\n.model                  Show the current model\n.model <name>           Switch this session to a model\n.activity [on|off]      Toggle reasoning and tool activity\n.exit                   Exit\n/name [args]            Run a Hermes slash command\n'.split('\n').map(colorCommand).join('\n'))
+          stdout.write('.help                   Show commands\n.login                  List saved gateways (* marks active)\n.login <url>            Add gateway using its host as the name\n.login <name> <url>     Add a named gateway\n.login <saved-name>     Reauthenticate a saved gateway\n.logout <name>          Forget one gateway\n.use <name>             Select gateway for chat\n.profile                List profiles on the active gateway\n.profile <name>         Select a profile\n.session                List saved sessions on this gateway and profile\n.session <name>         Switch to or create a session\n.model                  Show the current model\n.model <name>           Switch this session to a model\n.activity [on|off]      Toggle reasoning and tool activity\n.open <url>             Open a URL in your browser\n.file <path>            View a remote text file\n.download <path> [--to <local path>]  Download a remote file\n.link <path>            Create a clickable browser download link\n.attach <local path>    Queue a file or image\n.paste                  Queue a clipboard image\n.attachments            List queued attachments\n.detach <number|all>    Remove queued attachments\n.exit                   Exit\n/name [args]            Run a Hermes slash command\n'.split('\n').map(colorCommand).join('\n'))
           break
+        case '.attach': {
+          activeGateway()
+          const path = input.slice(command.length).trim()
+          if (!path) throw new Error('Usage: .attach <local path>')
+          const item = await attachFile(path.startsWith('~/') ? `${process.env.HOME ?? ''}/${path.slice(2)}` : path)
+          queueAttachment(item)
+          stdout.write(`Queued attachment: ${item.name}\n`)
+          break
+        }
+        case '.paste': {
+          if (args.length) throw new Error('Usage: .paste')
+          activeGateway()
+          const item = await clipboardImage()
+          queueAttachment(item)
+          stdout.write(`Queued attachment: ${item.name}\n`)
+          break
+        }
+        case '.attachments': {
+          if (args.length) throw new Error('Usage: .attachments')
+          activeGateway()
+          const queued = attachmentQueues.get(queueKey()) ?? []
+          if (!queued.length) stdout.write('No queued attachments.\n')
+          else queued.forEach((item, index) => stdout.write(`${index + 1}. ${item.name} (${item.bytes.length} bytes)\n`))
+          break
+        }
+        case '.detach': {
+          if (args.length !== 1) throw new Error('Usage: .detach <number|all>')
+          activeGateway()
+          const key = queueKey()
+          const queued = attachmentQueues.get(key) ?? []
+          if (args[0] === 'all') { attachmentQueues.delete(key); stdout.write('Attachments cleared.\n'); break }
+          const number = Number(args[0])
+          if (!Number.isInteger(number) || number < 1 || number > queued.length) throw new Error('Unknown attachment number. Use .attachments to list them.')
+          const [removed] = queued.splice(number - 1, 1)
+          if (!queued.length) attachmentQueues.delete(key)
+          stdout.write(`Removed attachment: ${removed.name}\n`)
+          break
+        }
+        case '.open': {
+          if (args.length !== 1) throw new Error('Usage: .open <http(s) URL>')
+          await openUrl(args[0])
+          stdout.write('Opened URL in your browser.\n')
+          break
+        }
+        case '.file': {
+          const path = input.slice(command.length).trim()
+          if (!path) throw new Error('Usage: .file <remote path>')
+          const gateway = activeGateway()
+          const savedId = session.gatewaySessions?.[gatewaySessionKey(gateway)]
+          const sessionId = savedId ? await remoteSession(gateway, await connection()) : undefined
+          const result = await readRemoteText(gateway.url, path, await fileHeaders(gateway), gateway.profile, sessionId)
+          stdout.write(`${result.text}${result.text.endsWith('\n') ? '' : '\n'}`)
+          if (result.truncated) stdout.write('[Remote file preview truncated.]\n')
+          break
+        }
+        case '.download': {
+          const argument = input.slice(command.length).trim()
+          const separator = /\s+--to\s+/.exec(argument)
+          const unquote = (value: string): string => {
+            const trimmed = value.trim()
+            return trimmed.length >= 2 && ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+              (trimmed.startsWith("'") && trimmed.endsWith("'"))) ? trimmed.slice(1, -1) : trimmed
+          }
+          const path = unquote(separator ? argument.slice(0, separator.index) : argument)
+          const local = separator ? unquote(argument.slice(separator.index + separator[0].length)) : undefined
+          if (!path || (separator && !local)) throw new Error('Usage: .download <remote path> [--to <local file>]')
+          const gateway = activeGateway()
+          const savedId = session.gatewaySessions?.[gatewaySessionKey(gateway)]
+          const sessionId = savedId ? await remoteSession(gateway, await connection()) : undefined
+          const destination = local?.startsWith('~/') ? `${homedir()}/${local.slice(2)}` : local
+          const saved = await downloadRemoteFile(gateway.url, path, destination, await fileHeaders(gateway), gateway.profile, sessionId)
+          stdout.write(`Downloaded to ${saved}\n`)
+          break
+        }
+        case '.link': {
+          let path = input.slice(command.length).trim()
+          if (path.length >= 2 && ((path.startsWith('"') && path.endsWith('"')) || (path.startsWith("'") && path.endsWith("'")))) path = path.slice(1, -1)
+          if (!path) throw new Error('Usage: .link <remote path>')
+          if (!stdout.isTTY) throw new Error('Browser links require an interactive terminal.')
+          const gateway = activeGateway()
+          const savedId = session.gatewaySessions?.[gatewaySessionKey(gateway)]
+          const sessionId = savedId ? await remoteSession(gateway, await connection()) : undefined
+          const url = await remoteFileLink(gateway.url, path, await fileHeaders(gateway), gateway.profile, sessionId)
+          stdout.write(`Browser download: ${terminalLink(url, path)} (expires in about 60 seconds)\n`)
+          break
+        }
         case '.activity': {
           if (args.length > 1 || (args.length === 1 && !['on', 'off'].includes(args[0]))) throw new Error('Usage: .activity [on|off]')
           showActivity = args.length ? args[0] === 'on' : !showActivity
@@ -380,7 +547,10 @@ async function main(): Promise<void> {
                 auth = undefined
               }
             }
-            auth ??= await browserLogin(target.url)
+            if (!auth) {
+              statusReporter.report('blocked', promptName)
+              try { auth = await browserLogin(target.url) } finally { statusReporter.report('idle', promptName) }
+            }
             await verifyNativeAuth(auth)
             auths[target.url] = auth
             await storage.saveAuths(auths)
@@ -522,6 +692,7 @@ async function main(): Promise<void> {
         case '/quit':
           closeConnection()
           terminal.close()
+          await statusReporter.close()
           return
         default:
           if (command.startsWith('.')) {
@@ -529,10 +700,13 @@ async function main(): Promise<void> {
             break
           }
           {
-            const gateway = activeGateway()
-            const connected = await connection()
-            const id = await remoteSession(gateway, connected)
-            if (/^\/[^\s/]+(?:\s|$)/.test(input)) {
+            statusReporter.report('working', promptName)
+            try {
+              const pendingKey = queueKey()
+              const gateway = activeGateway()
+              const connected = await connection()
+              const id = await remoteSession(gateway, connected)
+              if (/^\/[^\s/]+(?:\s|$)/.test(input)) {
               if (command.toLowerCase() === '/title') {
                 const requestedTitle = input.slice(command.length).trim()
                 if (requestedTitle) {
@@ -545,8 +719,13 @@ async function main(): Promise<void> {
                 } else {
                   stdout.write(`Title: ${await connected.sessionTitle(id) ?? promptName}\n`)
                 }
-              } else await runSlash(connected, id, input)
-            } else await sendChat(connected, id, input)
+                } else await runSlash(connected, id, input)
+              } else await sendChat(connected, id, input, pendingKey)
+              statusReporter.report('done', promptName)
+            } catch (error) {
+              statusReporter.report('error', promptName)
+              throw error
+            }
           }
       }
     } catch (error) {
@@ -556,6 +735,7 @@ async function main(): Promise<void> {
     if (stdin.isTTY) terminal.prompt()
   }
   closeConnection()
+  await statusReporter.close()
 }
 
 void main().catch((error: unknown) => {

@@ -29,6 +29,14 @@ At the prompt, run `.login https://hermes.example.com`, complete sign-in in your
 | `.model` | Show the current profile and model. |
 | `.model <name>` | Select a model for the current session. |
 | `.activity [on\|off]` | Toggle or set reasoning and tool activity display. |
+| `.open <url>` | Open an HTTP or HTTPS URL in your system browser. |
+| `.file <path>` | Display a remote text file. |
+| `.download <path> [--to <local file>]` | Download a remote file or image. |
+| `.link <path>` | Create a clickable browser download link for a remote file. |
+| `.attach <local path>` | Queue a local file or image for the next message. |
+| `.paste` | Queue a PNG image from the clipboard. |
+| `.attachments` | List attachments queued for the current session. |
+| `.detach <number\|all>` | Remove queued attachments. |
 | `.exit` | Exit the client. |
 
 ## Sessions and chat
@@ -37,9 +45,25 @@ Type `.help` for commands. `.login` lists saved gateways, with `*` marking the a
 
 Type a message at the prompt to send it to the active gateway. `.model` shows the current model for the selected gateway and profile; `.model <model>` switches this chat session to a model. If the same model name appears under multiple providers, use `.model <provider>:<model>`. Model switches are scoped to the active chat session. If the gateway requires confirmation for a model, read its message and rerun the command with `--confirm` to accept.
 
+Use the up and down arrow keys to browse previous entries, including messages and commands, during the current app run. History starts fresh when the app is relaunched.
+
+Use your terminal's normal copy and paste shortcuts. In terminals that support bracketed paste, a multi-line text paste appears as a placeholder in the prompt and is sent as one message with its line breaks intact when you press Enter.
+
+Use `.attach <local path>` to queue a file or image, then send a message to upload it to the active gateway and session. `.attachments` lists the queue; `.detach <number>` or `.detach all` removes items. Each attachment can be up to 10 MiB. Queues are kept in memory separately for each gateway, profile, and session; they clear once the gateway accepts the message. To attach a clipboard PNG, use `.paste` or Ctrl+V. Clipboard image access requires macOS or Linux with `wl-paste` (Wayland) or `xclip` (X11). If a terminal intercepts the shortcut or the clipboard contains a file, use `.attach` with its local path. Gateway and model support for attachments varies by version and model.
+
 Reasoning, thinking, status, tool, skill, and subagent activity sent by the gateway is displayed by default. Use `.activity` to toggle it, or `.activity on` and `.activity off` to set it explicitly. The setting lasts until the app exits. The available detail depends on what the gateway and model emit.
 
 Assistant responses are rendered as terminal Markdown, including headings, emphasis, lists, links, tables, and code blocks. Responses are formatted when complete; activity continues to appear while the gateway is working.
+
+HTTP and HTTPS links in assistant responses are clickable in terminals that support hyperlinks. Use `.open https://example.com` to open a URL in your system browser, or `.file /remote/path.txt` to read a text file from the selected gateway and profile. The file preview uses the active session when available and reports if the gateway truncates it. Binary files and Desktop preview windows are not supported; gateway file-access restrictions apply. Some older gateways may not offer the text preview endpoint.
+
+Use `.download /remote/path/image.png` to save a generated image or other file in the current local directory. `MEDIA:` paths from Hermes are accepted too. To choose a local filename, use `.download /remote/path/report.pdf --to ~/Downloads/report.pdf`. Paths may contain spaces; quote a path if needed. Existing local files are never overwritten. Downloads use the selected gateway, profile, and current session, subject to the gateway's file-access rules and download endpoint availability.
+
+If the session download endpoint returns 404, the client also tries compatible older gateway file endpoints and, for images, the media endpoint. If every route fails, the error lists their HTTP statuses. The gateway must be able to access the path; a file inside a separate agent container may not be visible to it.
+
+When an assistant response contains a `MEDIA:` path, the app also tries to display a clickable browser download link in terminals that support OSC 8 links. Use `.link <remote path>` to create a fresh link for any accessible remote file. The gateway's file-specific ticket expires after about 60 seconds, and clicking the link lets the browser download the file. This requires a gateway that supports browser file tickets; `.download` remains available otherwise.
+
+The client reports its state using OSC 7501 when running in a terminal, so Herdr Core can show whether Hermes Thin is working, done, waiting for browser sign-in, or encountered an error. In Herdr TUI, it also reports state through the pane socket when `HERDR_PANE_ID` and `HERDR_SOCKET_PATH` are present. Socket errors do not interrupt chat. The client clears its status when it exits.
 
 Switching gateways or profiles selects the `Hermes Thin` session. Its conversation is kept separately for each gateway and profile and resumes when you send a message. Use `.session <name>` to select another session afterward.
 

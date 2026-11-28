@@ -2,6 +2,7 @@ import type { NativeAuth } from './auth.js'
 import type { SavedGateway } from './storage.js'
 import { randomUUID } from 'node:crypto'
 import WebSocket from 'ws'
+import type { Attachment } from './attachments.js'
 
 type RpcError = { code: number; message: string; data?: unknown }
 type Pending = { resolve: (value: unknown) => void; reject: (reason: Error) => void; timer: ReturnType<typeof setTimeout> }
@@ -335,6 +336,28 @@ export class GatewayClient {
     return result ?? {}
   }
 
+  async stageAttachments(sessionId: string, attachments: Attachment[]): Promise<{ refs: string[]; images: Array<{ path: string; mime: string }> }> {
+    const refs: string[] = []
+    const images: Array<{ path: string; mime: string }> = []
+    for (const item of attachments) {
+      const result = object(await this.request(item.image ? 'image.attach_bytes' : 'file.attach', {
+        session_id: sessionId, ...this.profileParams(),
+        ...(item.image ? { content_base64: item.bytes.toString('base64'), filename: item.name } :
+          { data_url: `data:application/octet-stream;base64,${item.bytes.toString('base64')}`, name: item.name })
+      }))
+      if (result?.attached !== true) throw new Error(`Gateway could not attach ${item.name}.`)
+      if (item.image) {
+        const mime = typeof result.mime === 'string' ? result.mime : item.mime
+        if (typeof result.path !== 'string' || !mime) throw new Error(`Gateway returned an invalid image attachment for ${item.name}.`)
+        images.push({ path: result.path, mime })
+      } else {
+        if (typeof result.ref_text !== 'string' || !result.ref_text) throw new Error(`Gateway returned an invalid file attachment for ${item.name}.`)
+        refs.push(result.ref_text)
+      }
+    }
+    return { refs, images }
+  }
+
   async slash(sessionId: string, command: string): Promise<SlashResult> {
     const match = /^\/([^\s/]+)(?:\s+([\s\S]*))?$/.exec(command)
     if (!match) throw new Error('Invalid slash command.')
@@ -352,7 +375,8 @@ export class GatewayClient {
     return result as SlashResult
   }
 
-  async submit(sessionId: string, text: string, onDelta: (text: string) => void, onActivity?: (event: GatewayEvent) => void): Promise<{ text?: string; status?: string; error?: string }> {
+  async submit(sessionId: string, text: string, onDelta: (text: string) => void, onActivity?: (event: GatewayEvent) => void,
+    images: Array<{ path: string; mime: string }> = [], onAdmitted?: () => void): Promise<{ text?: string; status?: string; error?: string }> {
     let received = false
     let resolveDone!: (value: { text?: string; status?: string; error?: string }) => void
     let rejectDone!: (error: Error) => void
@@ -376,9 +400,21 @@ export class GatewayClient {
       }
     })
     try {
-      const admission = this.request('prompt.submit', { session_id: sessionId, text, ...this.profileParams() }, 30 * 60_000)
+      const params = { session_id: sessionId, text, ...this.profileParams() }
+      const admission = (async () => {
+        try {
+          await this.request('prompt.submit', { ...params, ...(images.length ? { attachments: images } : {}) }, 30 * 60_000)
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error)
+          if (!images.length || !/attachments/i.test(message) || !/extra inputs|unexpected (?:keyword|parameter|field)|unknown (?:parameter|field)/i.test(message)) throw error
+          await this.request('prompt.submit', params, 30 * 60_000)
+        }
+        onAdmitted?.()
+      })()
       await Promise.race([admission, done.then(() => undefined)])
-      return await done
+      const result = await done
+      onAdmitted?.()
+      return result
     } finally {
       clearTimeout(timer)
       off()
