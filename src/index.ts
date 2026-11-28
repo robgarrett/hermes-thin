@@ -2,6 +2,8 @@
 import { clearScreenDown, createInterface, cursorTo, moveCursor } from 'node:readline'
 import { stdin, stdout, stderr } from 'node:process'
 import { homedir } from 'node:os'
+import { readFile } from 'node:fs/promises'
+import { join } from 'node:path'
 import { parseArgs } from './cli.js'
 import { createStorage, gatewaySessionKey, type SavedGateway } from './storage.js'
 import { browserLogin, detectSignIn, refreshNativeAuth, verifyNativeAuth, type NativeAuth } from './auth.js'
@@ -9,11 +11,11 @@ import { GatewayClient, type GatewayEvent, type ModelOptions } from './gateway.j
 import { loadColors } from './colors.js'
 import { createMarkdownRenderer } from './markdown.js'
 import { createStatusReporter } from './status.js'
-import { downloadRemoteFile, openUrl, readRemoteText, remoteFileLink, terminalLink } from './open.js'
+import { downloadRemoteFile, readRemoteText } from './open.js'
 import { createPasteInput } from './paste.js'
-import { attachFile, clipboardImage, type Attachment } from './attachments.js'
+import { attachFile, clipboardImage, localAttachmentPath, type Attachment } from './attachments.js'
 
-const dotCommands = new Set(['.help', '.login', '.logout', '.use', '.profile', '.session', '.model', '.activity', '.open', '.file', '.download', '.link', '.attach', '.attachments', '.detach', '.paste', '.exit'])
+const dotCommands = new Set(['.help', '.login', '.logout', '.use', '.profile', '.session', '.model', '.activity', '.file', '.download', '.attach', '.attachments', '.detach', '.paste', '.exit', '.bye', '.quit', '.version'])
 const colorEnabled = Boolean(stdout.isTTY && process.env.TERM !== 'dumb' && !('NO_COLOR' in process.env))
 
 function gatewayUrl(raw: string): string {
@@ -258,10 +260,10 @@ async function main(): Promise<void> {
         if (event.type === 'reasoning.delta') reasoning += content
         if (streamKind !== event.type) {
           lineBreak()
-          stdout.write(`[${event.type === 'reasoning.delta' ? 'Reasoning' : event.type === 'thinking.delta' ? 'Thinking' : 'Subagent thinking'}] `)
+          stdout.write(colors.activity(`[${event.type === 'reasoning.delta' ? 'Reasoning' : event.type === 'thinking.delta' ? 'Thinking' : 'Subagent thinking'}] `))
           streamKind = event.type
         }
-        stdout.write(content)
+        stdout.write(colors.activity(content))
         openLine = !content.endsWith('\n')
         return
       }
@@ -269,13 +271,13 @@ async function main(): Promise<void> {
         const content = value('text')
         if (!content || content === reasoning) return
         lineBreak()
-        stdout.write(`[Reasoning] ${content}\n`)
+        stdout.write(`${colors.activity(`[Reasoning] ${content}`)}\n`)
         return
       }
       lineBreak()
       const details = Object.entries(payload).filter(([, value]) => value !== undefined && value !== null)
         .map(([key, value]) => `${key}: ${typeof value === 'string' ? value : JSON.stringify(value)}`).join(' | ')
-      stdout.write(`[${event.type}]${details ? ` ${details}` : ''}\n`)
+      stdout.write(`${colors.activity(`[${event.type}]${details ? ` ${details}` : ''}`)}\n`)
     }
     try {
       const response = await connected.submit(id, submitText, delta => {
@@ -284,20 +286,7 @@ async function main(): Promise<void> {
       }, activity, staged.images, clearSubmitted)
       if (!streamed && response.text) answer = response.text
       lineBreak()
-      if (answer) {
-        stdout.write(`${renderMarkdown(answer)}\n`)
-        if (stdout.isTTY) {
-          const paths = [...new Set([...answer.matchAll(/MEDIA:(?:"([^"\n]+)"|'([^'\n]+)'|([^\s<>`]+))/g)]
-            .map(match => match[1] ?? match[2] ?? match[3]))].slice(0, 5)
-          for (const path of paths) {
-            try {
-              const gateway = activeGateway()
-              const url = await remoteFileLink(gateway.url, path, await fileHeaders(gateway), gateway.profile, id)
-              stdout.write(`Browser download: ${terminalLink(url, path)} (expires in about 60 seconds)\n`)
-            } catch { stdout.write(`Browser link unavailable for ${path.replace(/\p{Cc}/gu, '')}; use .download or .link.\n`) }
-          }
-        }
-      }
+      if (answer) stdout.write(`${renderMarkdown(answer)}\n`)
       if (response.error) throw new Error(`Gateway error: ${response.error}`)
       else if (response.status && response.status !== 'complete') stdout.write(`Gateway status: ${response.status}\n`)
     } catch (error) {
@@ -343,7 +332,19 @@ async function main(): Promise<void> {
     throw new Error('Too many slash command aliases.')
   }
 
-  stdout.write(`Hermes Thin — ${session.name}\nType .help for commands.\n\n`)
+  let buildInfo: { version: string; year: number }
+  try {
+    buildInfo = JSON.parse(await readFile(join(__dirname, 'build-info.json'), 'utf8')) as typeof buildInfo
+  } catch (error) {
+    if (!error || typeof error !== 'object' || !('code' in error) || error.code !== 'ENOENT') throw error
+    const packageInfo = JSON.parse(await readFile(join(__dirname, '..', 'package.json'), 'utf8')) as { version: string }
+    buildInfo = { version: packageInfo.version, year: new Date().getFullYear() }
+  }
+  function showHeader(): void {
+    const banner = session.name === 'Hermes Thin' ? 'Hermes Thin' : `Hermes Thin — ${session.name}`
+    stdout.write(`${banner}\nVersion ${buildInfo.version} (c) ${buildInfo.year} Rob Garrett\nType .help for commands.\n\n`)
+  }
+  showHeader()
   if (activeSessionKey() && session.gatewaySessions?.[activeSessionKey()!]) {
     try { await remoteSession(activeGateway(), await connection()) } catch (error) {
       stdout.write(`Could not resume Hermes session: ${error instanceof Error ? error.message : String(error)}\n`)
@@ -415,13 +416,16 @@ async function main(): Promise<void> {
         case '':
           break
         case '.help':
-          stdout.write('.help                   Show commands\n.login                  List saved gateways (* marks active)\n.login <url>            Add gateway using its host as the name\n.login <name> <url>     Add a named gateway\n.login <saved-name>     Reauthenticate a saved gateway\n.logout <name>          Forget one gateway\n.use <name>             Select gateway for chat\n.profile                List profiles on the active gateway\n.profile <name>         Select a profile\n.session                List saved sessions on this gateway and profile\n.session <name>         Switch to or create a session\n.model                  Show the current model\n.model <name>           Switch this session to a model\n.activity [on|off]      Toggle reasoning and tool activity\n.open <url>             Open a URL in your browser\n.file <path>            View a remote text file\n.download <path> [--to <local path>]  Download a remote file\n.link <path>            Create a clickable browser download link\n.attach <local path>    Queue a file or image\n.paste                  Queue a clipboard image\n.attachments            List queued attachments\n.detach <number|all>    Remove queued attachments\n.exit                   Exit\n/name [args]            Run a Hermes slash command\n'.split('\n').map(colorCommand).join('\n'))
+          stdout.write('.activity [on|off]      Toggle reasoning and tool activity\n.attach <local path>    Queue a file or image\n.attachments            List queued attachments\n.bye                    Exit\n.detach <number|all>    Remove queued attachments\n.download <path> [--to <local path>]  Download a remote file\n.exit                   Exit\n.file <path>            View a remote text file\n.help                   Show commands\n.login                  List saved gateways (* marks active)\n.login <url>            Add gateway using its host as the name\n.login <name> <url>     Add a named gateway\n.login <saved-name>     Reauthenticate a saved gateway\n.logout <name>          Forget one gateway\n.model                  List models (* marks active)\n.model <name>           Switch this session to a model\n.paste                  Queue a clipboard image\n.profile                List profiles (* marks active)\n.profile <name>         Select a profile\n.quit                   Exit\n.session                List saved sessions on this gateway and profile\n.session <name>         Switch to or create a session\n.use <name>             Select gateway for chat\n.version                Show the opening header\n/name [args]            Run a Hermes slash command\n'.split('\n').map(colorCommand).join('\n'))
+          break
+        case '.version':
+          showHeader()
           break
         case '.attach': {
           activeGateway()
           const path = input.slice(command.length).trim()
           if (!path) throw new Error('Usage: .attach <local path>')
-          const item = await attachFile(path.startsWith('~/') ? `${process.env.HOME ?? ''}/${path.slice(2)}` : path)
+          const item = await attachFile(localAttachmentPath(path))
           queueAttachment(item)
           stdout.write(`Queued attachment: ${item.name}\n`)
           break
@@ -455,12 +459,6 @@ async function main(): Promise<void> {
           stdout.write(`Removed attachment: ${removed.name}\n`)
           break
         }
-        case '.open': {
-          if (args.length !== 1) throw new Error('Usage: .open <http(s) URL>')
-          await openUrl(args[0])
-          stdout.write('Opened URL in your browser.\n')
-          break
-        }
         case '.file': {
           const path = input.slice(command.length).trim()
           if (!path) throw new Error('Usage: .file <remote path>')
@@ -489,18 +487,6 @@ async function main(): Promise<void> {
           const destination = local?.startsWith('~/') ? `${homedir()}/${local.slice(2)}` : local
           const saved = await downloadRemoteFile(gateway.url, path, destination, await fileHeaders(gateway), gateway.profile, sessionId)
           stdout.write(`Downloaded to ${saved}\n`)
-          break
-        }
-        case '.link': {
-          let path = input.slice(command.length).trim()
-          if (path.length >= 2 && ((path.startsWith('"') && path.endsWith('"')) || (path.startsWith("'") && path.endsWith("'")))) path = path.slice(1, -1)
-          if (!path) throw new Error('Usage: .link <remote path>')
-          if (!stdout.isTTY) throw new Error('Browser links require an interactive terminal.')
-          const gateway = activeGateway()
-          const savedId = session.gatewaySessions?.[gatewaySessionKey(gateway)]
-          const sessionId = savedId ? await remoteSession(gateway, await connection()) : undefined
-          const url = await remoteFileLink(gateway.url, path, await fileHeaders(gateway), gateway.profile, sessionId)
-          stdout.write(`Browser download: ${terminalLink(url, path)} (expires in about 60 seconds)\n`)
           break
         }
         case '.activity': {
@@ -672,8 +658,17 @@ async function main(): Promise<void> {
           const modelSessionId = savedId ? await remoteSession(gateway, connected) : undefined
           if (args.length === 0) {
             const current = await connected.currentSelection(modelSessionId)
+            const options = await connected.modelOptions(modelSessionId)
+            const choices = options.providers.flatMap(provider => (provider.models ?? []).map(model => ({ provider: provider.slug, model })))
+            const matches = choices.filter(choice => choice.model === current.model && (!current.provider || choice.provider === current.provider))
             stdout.write(`Profile: ${current.profile ?? gateway.profile ?? 'unknown'}\n`)
-            stdout.write(`Model: ${current.model ? `${current.provider ? `${current.provider}:` : ''}${current.model}` : 'unknown'}\n`)
+            stdout.write('Models:\n')
+            for (const choice of choices) {
+              const active = matches.length === 1 && choice === matches[0]
+              stdout.write(`${active ? '* ' : '  '}${choice.provider}:${choice.model}\n`)
+            }
+            if (!choices.length) stdout.write('  No models listed by the gateway.\n')
+            if (matches.length !== 1) stdout.write(`Current: ${current.model ? `* ${current.provider ? `${current.provider}:` : ''}${current.model}` : 'unknown'}\n`)
             break
           }
           const options = await connected.modelOptions(modelSessionId)
@@ -688,6 +683,8 @@ async function main(): Promise<void> {
           break
         }
         case '.exit':
+        case '.bye':
+        case '.quit':
         case '/exit':
         case '/quit':
           closeConnection()

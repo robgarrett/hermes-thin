@@ -2,11 +2,11 @@ import { readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 
 const codes: Record<string, number> = {
-  black: 30, red: 31, green: 32, yellow: 33, blue: 34, magenta: 35, cyan: 36, white: 37,
+  black: 30, red: 31, green: 32, yellow: 33, darkYellow: 33, blue: 34, magenta: 35, cyan: 36, white: 37,
   brightBlack: 90, brightRed: 91, brightGreen: 92, brightYellow: 93, brightBlue: 94,
   brightMagenta: 95, brightCyan: 96, brightWhite: 97
 }
-const defaults = { sessionTitle: 'magenta', command: 'green', heading: 'cyan', heading1: 'brightCyan',
+const defaults = { sessionTitle: 'magenta', command: 'green', activity: 'darkYellow', heading: 'cyan', heading1: 'brightCyan',
   markdownCode: 'yellow', markdownLink: 'blue', markdownQuote: 'brightBlack' }
 
 export type Colors = Record<keyof typeof defaults, (text: string) => string>
@@ -29,7 +29,7 @@ export async function loadColors(dataDir: string, enabled: boolean): Promise<Col
     }
     return text => enabled && value !== 'none' ? `\x1b[${codes[value]}m${text}\x1b[39m` : text
   }
-  return { sessionTitle: color('sessionTitle'), command: color('command'), heading: color('heading'),
+  return { sessionTitle: color('sessionTitle'), command: color('command'), activity: color('activity'), heading: color('heading'),
     heading1: color('heading1'), markdownCode: color('markdownCode'), markdownLink: color('markdownLink'),
     markdownQuote: color('markdownQuote') }
 }

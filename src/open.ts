@@ -1,4 +1,3 @@
-import { spawn } from 'node:child_process'
 import { stripVTControlCharacters } from 'node:util'
 import { createWriteStream } from 'node:fs'
 import { link, rm } from 'node:fs/promises'
@@ -13,17 +12,6 @@ export function webUrl(input: string): string {
   try { url = new URL(input) } catch { throw new Error('Enter a valid HTTP or HTTPS URL.') }
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) throw new Error('Enter an HTTP or HTTPS URL without credentials.')
   return url.href
-}
-
-export async function openUrl(input: string): Promise<void> {
-  const url = webUrl(input)
-  const command = process.platform === 'darwin' ? 'open' : process.platform === 'win32' ? 'rundll32' : 'xdg-open'
-  const args = process.platform === 'win32' ? ['url.dll,FileProtocolHandler', url] : [url]
-  await new Promise<void>((resolve, reject) => {
-    const child = spawn(command, args, { stdio: 'ignore', detached: true })
-    child.once('error', reject)
-    child.once('spawn', () => { child.unref(); resolve() })
-  })
 }
 
 export async function readRemoteText(baseUrl: string, path: string, headers: Record<string, string>, profile?: string, sessionId?: string): Promise<{ text: string; truncated: boolean }> {
@@ -113,27 +101,3 @@ export async function downloadRemoteFile(baseUrl: string, remotePath: string, de
   return target
 }
 
-export async function remoteFileLink(baseUrl: string, remotePath: string, headers: Record<string, string>, profile?: string, sessionId?: string): Promise<string> {
-  const path = remotePath.replace(/^MEDIA:/i, '').trim()
-  if (!path || /\p{Cc}/u.test(path)) throw new Error('Enter a valid remote file path.')
-  const params = { route: 'download', path, ...(profile ? { profile } : {}), ...(sessionId ? { session_id: sessionId } : {}) }
-  const response = await fetch(`${baseUrl}/api/files/ticket`, {
-    method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' },
-    body: JSON.stringify(params), redirect: 'error', signal: AbortSignal.timeout(15_000)
-  })
-  if (!response.ok) throw new Error(`Could not create browser link (HTTP ${response.status}).`)
-  const data: unknown = await response.json()
-  if (!data || typeof data !== 'object' || !('ticket' in data) || typeof data.ticket !== 'string' || !data.ticket) {
-    throw new Error('Gateway returned an invalid file ticket.')
-  }
-  const url = new URL(`${baseUrl}/api/fs/download`)
-  url.searchParams.set('path', path)
-  if (profile) url.searchParams.set('profile', profile)
-  if (sessionId) url.searchParams.set('session_id', sessionId)
-  url.searchParams.set('ticket', data.ticket)
-  return url.href
-}
-
-export function terminalLink(url: string, label: string): string {
-  return `\x1b]8;;${webUrl(url)}\x1b\\${stripVTControlCharacters(label).replace(/\p{Cc}/gu, '')}\x1b]8;;\x1b\\`
-}

@@ -6,6 +6,21 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import { WebSocketServer } from 'ws'
 import { createStorage } from '../dist/storage.js'
+import { attachFile, localAttachmentPath } from '../dist/attachments.js'
+
+test('accepts quoted and terminal-escaped attachment paths containing spaces', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'hermes attach '))
+  try {
+    const path = join(dir, 'photo with spaces.jpg')
+    await writeFile(path, 'test')
+    const escaped = path.replaceAll(' ', '\\ ')
+    for (const input of [path, `'${path}'`, `"${path}"`, escaped, `'${escaped}'`]) {
+      const item = await attachFile(localAttachmentPath(input))
+      assert.equal(item.name, 'photo with spaces.jpg')
+      assert.equal(item.bytes.toString(), 'test')
+    }
+  } finally { await rm(dir, { recursive: true, force: true }) }
+})
 
 for (const legacy of [false, true]) test(`attachments are submitted on the same session${legacy ? ' with legacy fallback' : ''}`, async () => {
   const dir = await mkdtemp(join(tmpdir(), 'hermes-attachments-'))

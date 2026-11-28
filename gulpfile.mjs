@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process'
-import { rm } from 'node:fs/promises'
+import { readFile, rm, writeFile } from 'node:fs/promises'
 import { series } from 'gulp'
 
 const npmCommand = process.platform === 'win32' ? 'npm.cmd' : 'npm'
@@ -20,11 +20,16 @@ function compile() {
   return run(npmCommand, ['run', 'compile'])
 }
 
+async function buildInfo() {
+  const packageInfo = JSON.parse(await readFile('package.json', 'utf8'))
+  await writeFile('dist/build-info.json', `${JSON.stringify({ version: packageInfo.version, year: new Date().getFullYear() })}\n`)
+}
+
 function launch() {
   const startIndex = process.argv.indexOf('start')
   const appArgs = process.argv.slice(startIndex + 1).filter(arg => arg !== '--')
   return run(process.execPath, ['dist/index.js', ...appArgs])
 }
 
-export const build = series(clean, lint, compile)
+export const build = series(clean, lint, compile, buildInfo)
 export const start = series(build, launch)

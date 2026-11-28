@@ -175,7 +175,8 @@ test('gateway listing and profile selection persist without mixing conversations
       } else if (request.method === 'profiles.list') {
         reply({ profiles: [{ name: 'primary', is_default: true }, { name: 'work' }] })
       } else if (request.method === 'model.options') {
-        reply({ provider: 'mock', model: request.params.profile === 'work' ? 'work-model' : 'main-model', providers: [] })
+        reply({ provider: 'mock', model: request.params.profile === 'work' ? 'work-model' : 'main-model',
+          providers: [{ slug: 'mock', name: 'Mock', models: ['main-model', 'work-model'] }] })
       } else if (request.method === 'session.create') {
         currentStoredId = `stored-${conversations.size + 1}`
         conversations.set(currentStoredId, { profile: request.params.profile ?? 'primary' })
@@ -204,15 +205,15 @@ test('gateway listing and profile selection persist without mixing conversations
     assert.match(first, /Gateways:\n\* test:/)
     assert.match(first, /Unknown command: \.status/)
     assert.match(first, /Profiles on test:\n\* primary\n  work/)
-    assert.match(first, /Model: mock:main-model/)
-    assert.match(first, /Model: mock:work-model/)
+    assert.match(first, /Models:\n\* mock:main-model\n  mock:work-model/)
+    assert.match(first, /Models:\n  mock:main-model\n\* mock:work-model/)
     assert.equal((await storage.openSession('Hermes Thin')).gatewaySessions[url], 'stored-1')
     assert.equal((await storage.openSession('Hermes Thin')).gatewaySessions[`${url}#profile=work`], 'stored-2')
     assert.equal((await storage.loadGateways())[0].profile, 'work')
     const second = await runClient(dataDir, 'Hermes Thin', '.profile\n.model\nagain\n.exit\n')
     assert.match(second, /Resumed Hermes session \(2 messages\)/)
     assert.match(second, /Profiles on test:\n  primary\n\* work/)
-    assert.match(second, /Model: mock:work-model/)
+    assert.match(second, /Models:\n  mock:main-model\n\* mock:work-model/)
     assert.equal(calls.filter(call => call.method === 'session.create').length, 2)
     assert.equal(calls.filter(call => call.method === 'session.resume').length, 2)
     const activity = await runClient(dataDir, 'Hermes Thin', 'first\n.activity off\nsecond\n.activity on\nthird\n.exit\n')

@@ -1,11 +1,21 @@
 import { execFile } from 'node:child_process'
 import { readFile, stat } from 'node:fs/promises'
 import { basename } from 'node:path'
+import { homedir } from 'node:os'
 import { promisify } from 'node:util'
 
 const exec = promisify(execFile)
 const maxBytes = 10 * 1024 * 1024
 export type Attachment = { name: string; bytes: Buffer; image: boolean; mime?: string }
+
+export function localAttachmentPath(input: string): string {
+  let path = input.trim()
+  if (path.length >= 2 && ((path.startsWith("'") && path.endsWith("'")) ||
+    (path.startsWith('"') && path.endsWith('"')))) path = path.slice(1, -1)
+  path = path.replace(/\\([ \t])/g, '$1')
+  if (path === '~') return homedir()
+  return path.startsWith('~/') ? `${homedir()}${path.slice(1)}` : path
+}
 
 export function attachment(name: string, bytes: Buffer): Attachment {
   if (!bytes.length || bytes.length > maxBytes) throw new Error('Attachment must be between 1 byte and 10 MiB.')

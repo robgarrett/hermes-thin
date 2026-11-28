@@ -4,7 +4,7 @@ import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { downloadRemoteFile, readRemoteText, remoteFileLink, terminalLink, webUrl } from '../dist/open.js'
+import { downloadRemoteFile, readRemoteText, webUrl } from '../dist/open.js'
 
 test('reads remote text with profile, session, and authentication', async () => {
   const server = createServer((request, response) => {
@@ -27,31 +27,6 @@ test('reads remote text with profile, session, and authentication', async () => 
   } finally {
     await new Promise(resolve => server.close(resolve))
   }
-})
-
-test('creates a scoped browser link without putting the gateway credential in the URL', async () => {
-  const server = createServer((request, response) => {
-    assert.equal(request.url, '/api/files/ticket')
-    assert.equal(request.headers.authorization, 'Bearer secret')
-    let body = ''
-    request.on('data', chunk => { body += chunk })
-    request.on('end', () => {
-      assert.deepEqual(JSON.parse(body), { route: 'download', path: '/workspace/photo.png', profile: 'work', session_id: 'sid' })
-      response.setHeader('Content-Type', 'application/json')
-      response.end(JSON.stringify({ ticket: 'scoped-ticket' }))
-    })
-  })
-  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
-  try {
-    const base = `http://127.0.0.1:${server.address().port}`
-    const result = await remoteFileLink(base, 'MEDIA:/workspace/photo.png', { Authorization: 'Bearer secret' }, 'work', 'sid')
-    const url = new URL(result)
-    assert.equal(url.pathname, '/api/fs/download')
-    assert.equal(url.searchParams.get('ticket'), 'scoped-ticket')
-    assert.equal(url.searchParams.get('path'), '/workspace/photo.png')
-    assert.doesNotMatch(result, /secret/)
-    assert.match(terminalLink(result, 'photo.png'), /\x1b\]8;;http/)
-  } finally { await new Promise(resolve => server.close(resolve)) }
 })
 
 test('downloads remote binary files without replacing local files', async () => {
