@@ -1,0 +1,32 @@
+{
+  "name": "hermes-thin",
+  "version": "0.1.0",
+  "private": true,
+  "description": "A TypeScript terminal client for a remote Hermes gateway",
+  "bin": {
+    "hermes-thin": "./dist/index.js"
+  },
+  "scripts": {
+    "dev": "tsx src/index.ts",
+    "clean": "gulp clean",
+    "compile": "tsc",
+    "build": "gulp build",
+    "test": "npm run build && node --test test/*.test.mjs",
+    "lint": "eslint src",
+    "start": "gulp start"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@types/node": "^22.0.0",
+    "@types/ws": "^8.18.2",
+    "eslint": "^10.16.0",
+    "gulp": "^5.0.1",
+    "gulp-cli": "^3.1.0",
+    "tsx": "^4.0.0",
+    "typescript": "^5.9.0",
+    "typescript-eslint": "^8.74.0"
+  },
+  "dependencies": {
+    "ws": "^8.23.1"
+  }
+}

@@ -1,0 +1,388 @@
+import type { NativeAuth } from './auth.js'
+import type { SavedGateway } from './storage.js'
+import { randomUUID } from 'node:crypto'
+import WebSocket from 'ws'
+
+type RpcError = { code: number; message: string; data?: unknown }
+type Pending = { resolve: (value: unknown) => void; reject: (reason: Error) => void; timer: ReturnType<typeof setTimeout> }
+export type GatewayEvent = { type: string; session_id?: string; payload?: Record<string, unknown> }
+export type ModelOptions = {
+  model?: string
+  provider?: string
+  providers: Array<{ slug: string; name: string; models?: string[] }>
+}
+export type CurrentSelection = { profile?: string; provider?: string; model?: string }
+export type GatewayProfile = { name: string; displayName?: string; isDefault?: boolean }
+export type SlashResult = {
+  type?: 'exec' | 'plugin' | 'alias' | 'send' | 'skill' | 'prefill'
+  output?: string
+  warning?: string
+  target?: string
+  message?: string
+  notice?: string
+}
+export type GatewaySession = { sessionId: string; storedId: string; messageCount: number; resumed: boolean; replacedMissing: boolean; title?: string; revision?: number }
+
+function object(value: unknown): Record<string, unknown> | undefined {
+  return typeof value === 'object' && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : undefined
+}
+
+function snapshotTitle(snapshot: Record<string, unknown>): string | undefined {
+  const info = object(snapshot.info)
+  const title = typeof info?.title === 'string' ? info.title : snapshot.title
+  return typeof title === 'string' && title.trim() ? title : undefined
+}
+
+function rpcError(value: RpcError): Error {
+  const error = new Error(value.message)
+  error.name = `Gateway RPC ${value.code}`
+  return error
+}
+
+async function connectionUrl(gateway: SavedGateway, auth?: NativeAuth, token?: string): Promise<string> {
+  const url = new URL(`${gateway.url}/api/ws`)
+  url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
+  if (gateway.mode === 'token') {
+    if (!token) throw new Error(`Session token missing for ${gateway.name}.`)
+    url.searchParams.set('token', token)
+  } else {
+    if (!auth) throw new Error(`Sign in to ${gateway.name} with .login ${gateway.name}.`)
+    const response = await fetch(`${gateway.url}/api/auth/ws-ticket`, {
+      method: 'POST', headers: { Authorization: `Bearer ${auth.accessToken}` }, signal: AbortSignal.timeout(15_000)
+    })
+    if (!response.ok) throw new Error(`Could not get a WebSocket ticket (HTTP ${response.status}). Try .login ${gateway.name}.`)
+    const body: unknown = await response.json()
+    const ticket = object(body)?.ticket
+    if (typeof ticket !== 'string' || !ticket) throw new Error('Gateway returned an invalid WebSocket ticket.')
+    url.searchParams.set('ticket', ticket)
+  }
+  return url.href
+}
+
+export class GatewayClient {
+  private socket: WebSocket
+  private nextId = 1
+  private pending = new Map<number, Pending>()
+  private listeners = new Set<(event: GatewayEvent) => void>()
+  private profile?: string
+
+  private constructor(socket: WebSocket, profile?: string) {
+    this.socket = socket
+    this.profile = profile
+    socket.on('message', data => this.receive(data.toString()))
+    socket.on('close', () => this.failPending(new Error('Gateway connection closed.')))
+    socket.on('error', error => this.failPending(new Error(`Gateway connection failed: ${error.message}`)))
+  }
+
+  static async connect(gateway: SavedGateway, auth?: NativeAuth, token?: string): Promise<GatewayClient> {
+    const url = await connectionUrl(gateway, auth, token)
+    const socket = new WebSocket(url)
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => { socket.terminate(); reject(new Error('Gateway connection timed out.')) }, 15_000)
+        socket.once('open', () => { clearTimeout(timer); resolve() })
+        socket.once('unexpected-response', (_request, response) => {
+          clearTimeout(timer)
+          response.resume()
+          const status = response.statusCode ?? 0
+          const detail = status === 401 || status === 403 ? ` Sign in again with .login ${gateway.name}.` :
+            status === 404 ? ' This endpoint may not expose the Hermes TUI gateway.' : ''
+          reject(new Error(`Gateway WebSocket rejected the connection (HTTP ${status}).${detail}`))
+        })
+        socket.once('error', error => { clearTimeout(timer); reject(new Error(`Gateway WebSocket connection failed: ${error.message}`)) })
+        socket.once('close', () => { clearTimeout(timer); reject(new Error('Gateway WebSocket closed before opening.')) })
+      })
+    } catch (error) {
+      socket.close()
+      throw error
+    }
+    const client = new GatewayClient(socket, gateway.profile)
+    try {
+      const runtime = object(await client.request('runtime.describe', {}))
+      const create = object(runtime?.session_create)
+      if (Array.isArray(create?.sources) && !create.sources.includes('tui')) {
+        throw new Error('This gateway does not allow TUI sessions.')
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      if (!/unknown method: runtime\.describe|method not found.*runtime\.describe/i.test(message)) {
+        client.close()
+        throw error
+      }
+    }
+    return client
+  }
+
+  get open(): boolean { return this.socket.readyState === WebSocket.OPEN }
+  private profileParams(): { profile?: string } { return this.profile ? { profile: this.profile } : {} }
+
+  async profiles(): Promise<GatewayProfile[]> {
+    const result = object(await this.request('profiles.list', { include_sessions: false }))
+    if (!Array.isArray(result?.profiles)) throw new Error('Gateway returned an invalid profile list.')
+    return result.profiles.map(object).filter((row): row is Record<string, unknown> =>
+      typeof row?.name === 'string' && Boolean(row.name)).map(row => ({
+      name: row.name as string,
+      displayName: typeof row.display_name === 'string' ? row.display_name : undefined,
+      isDefault: row.is_default === true
+    }))
+  }
+
+  onEvent(listener: (event: GatewayEvent) => void): () => void {
+    this.listeners.add(listener)
+    return () => this.listeners.delete(listener)
+  }
+
+  private failPending(error: Error): void {
+    for (const [id, pending] of this.pending) {
+      clearTimeout(pending.timer)
+      pending.reject(error)
+      this.pending.delete(id)
+    }
+    for (const listener of this.listeners) listener({ type: 'connection.closed' })
+  }
+
+  private receive(raw: string): void {
+    let message: Record<string, unknown> | undefined
+    try { message = object(JSON.parse(raw) as unknown) } catch { return }
+    if (!message) return
+    if (message.method === 'event') {
+      const params = object(message.params)
+      if (typeof params?.type === 'string') {
+        const gatewayEvent: GatewayEvent = {
+          type: params.type,
+          session_id: typeof params.session_id === 'string' ? params.session_id : undefined,
+          payload: object(params.payload)
+        }
+        for (const listener of this.listeners) listener(gatewayEvent)
+      }
+      return
+    }
+    if (typeof message.method === 'string' && 'id' in message) {
+      this.socket.send(JSON.stringify({ jsonrpc: '2.0', id: message.id, error: { code: -32601, message: 'Unsupported client request' } }))
+      return
+    }
+    if (typeof message.id !== 'number') return
+    const pending = this.pending.get(message.id)
+    if (!pending) return
+    this.pending.delete(message.id)
+    clearTimeout(pending.timer)
+    const error = object(message.error)
+    if (error && typeof error.code === 'number' && typeof error.message === 'string') {
+      pending.reject(rpcError(error as RpcError))
+    } else {
+      pending.resolve(message.result)
+    }
+  }
+
+  request(method: string, params: Record<string, unknown>, timeoutMs = 30_000): Promise<unknown> {
+    if (!this.open) return Promise.reject(new Error('Gateway connection is closed.'))
+    const id = this.nextId++
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.pending.delete(id)
+        reject(new Error(`${method} timed out.`))
+      }, timeoutMs)
+      this.pending.set(id, { resolve, reject, timer })
+      this.socket.send(JSON.stringify({ jsonrpc: '2.0', id, method, params }))
+    })
+  }
+
+  async session(savedId: string | undefined, title: string): Promise<GatewaySession> {
+    let missing = false
+    if (savedId) {
+      try {
+        const resumed = object(await this.request('session.resume', { session_id: savedId, ...this.profileParams() }))
+        if (typeof resumed?.session_id === 'string' && resumed.session_id) {
+          return {
+            sessionId: resumed.session_id,
+            storedId: typeof resumed.stored_session_id === 'string' && resumed.stored_session_id ? resumed.stored_session_id : savedId,
+            messageCount: typeof resumed.message_count === 'number' ? resumed.message_count : 0,
+            resumed: true,
+            replacedMissing: false,
+            title: snapshotTitle(resumed),
+            revision: typeof resumed.revision === 'number' ? resumed.revision : undefined
+          }
+        }
+        throw new Error('Gateway returned an invalid session.resume response.')
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        if (!/not found|unknown session|no such session/i.test(message)) throw error
+        missing = true
+      }
+    }
+    if (missing) {
+      try {
+        const listing = object(await this.request('session.list', { title, ...this.profileParams() }))
+        const matches = Array.isArray(listing?.sessions) ? listing.sessions.map(object).filter(row =>
+          row?.title === title && row.source === 'tui' && typeof row.id === 'string') : []
+        if (matches.length === 1) {
+          const recovered = object(await this.request('session.resume', { session_id: matches[0]!.id, ...this.profileParams() }))
+          if (typeof recovered?.session_id === 'string' && recovered.session_id) {
+            return {
+              sessionId: recovered.session_id,
+              storedId: typeof recovered.stored_session_id === 'string' && recovered.stored_session_id
+                ? recovered.stored_session_id : matches[0]!.id as string,
+              messageCount: typeof recovered.message_count === 'number' ? recovered.message_count : 0,
+              resumed: true,
+              replacedMissing: false,
+              title: snapshotTitle(recovered),
+              revision: typeof recovered.revision === 'number' ? recovered.revision : undefined
+            }
+          }
+        }
+      } catch { /* The old runtime ID cannot always be linked to a stored conversation. */ }
+    }
+    const created = object(await this.request('session.create', { source: 'tui', title, ...this.profileParams() }))
+    if (typeof created?.session_id !== 'string') throw new Error('Gateway did not return a session ID.')
+    if (typeof created.stored_session_id !== 'string' || !created.stored_session_id) {
+      throw new Error('Gateway did not return a durable session ID.')
+    }
+    return { sessionId: created.session_id, storedId: created.stored_session_id, messageCount: 0,
+      resumed: false, replacedMissing: missing, title: snapshotTitle(created),
+      revision: typeof created.revision === 'number' ? created.revision : undefined }
+  }
+
+  async renameSession(sessionId: string, storedId: string, title: string, revision?: number): Promise<{ sessionId: string; revision?: number; title: string }> {
+    if (revision === undefined) {
+      let result: Record<string, unknown> | undefined
+      try {
+        result = object(await this.request('session.title', { session_id: sessionId, title, ...this.profileParams() }))
+      } catch (error) {
+        if (/unknown method|method not found|unsupported/i.test(error instanceof Error ? error.message : String(error))) {
+          throw new Error('This gateway does not support renaming this session. Update Hermes on the gateway to use /title.', { cause: error })
+        }
+        throw error
+      }
+      if (typeof result?.title !== 'string' || !result.title.trim()) {
+        throw new Error('Gateway returned an invalid session.title result.')
+      }
+      return { sessionId, title: result.title }
+    }
+    let requestId = randomUUID()
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const result = object(await this.request('session.mutate', {
+          session_id: sessionId, request_id: requestId, expected_revision: revision,
+          operation: 'rename', payload: { title }
+        }))
+        if (result?.operation !== 'rename' || result.session_id !== sessionId || typeof result.revision !== 'number') {
+          throw new Error('Gateway returned an invalid rename result.')
+        }
+        return { sessionId, revision: result.revision, title: typeof result.title === 'string' ? result.title : title }
+      } catch (error) {
+        if (attempt || !/revision_conflict/i.test(error instanceof Error ? error.message : String(error))) throw error
+        const snapshot = object(await this.request('session.resume', { session_id: storedId, omit_messages: true, ...this.profileParams() }))
+        if (typeof snapshot?.session_id !== 'string' || typeof snapshot.revision !== 'number') {
+          throw new Error('Gateway did not return a valid session revision after a conflict.', { cause: error })
+        }
+        sessionId = snapshot.session_id
+        revision = snapshot.revision
+        requestId = randomUUID()
+      }
+    }
+    throw new Error('Could not rename the session.')
+  }
+
+  async sessionTitle(sessionId: string): Promise<string | undefined> {
+    const info = object(await this.request('session.info', { session_id: sessionId }))
+    return typeof info?.title === 'string' && info.title.trim() ? info.title : undefined
+  }
+
+  async modelOptions(sessionId?: string): Promise<ModelOptions> {
+    const result = object(await this.request('model.options', { ...(sessionId ? { session_id: sessionId } : {}), explicit_only: true, ...this.profileParams() }))
+    if (!Array.isArray(result?.providers)) throw new Error('Gateway returned an invalid model list.')
+    return result as ModelOptions
+  }
+
+  async currentSelection(sessionId?: string): Promise<CurrentSelection> {
+    let info: Record<string, unknown> | undefined
+    if (sessionId) {
+      try { info = object(await this.request('session.info', { session_id: sessionId })) } catch { /* Fall back to gateway defaults. */ }
+    }
+    const selection: CurrentSelection = {
+      profile: typeof info?.profile_name === 'string' ? info.profile_name : undefined,
+      provider: typeof info?.provider === 'string' ? info.provider : undefined,
+      model: typeof info?.model === 'string' ? info.model : undefined
+    }
+    selection.profile ??= this.profile
+    if (!selection.profile) {
+      try {
+        const roster = object(await this.request('profiles.list', { include_sessions: false }))
+        const first = Array.isArray(roster?.profiles) ? object(roster.profiles[0]) : undefined
+        if (typeof first?.name === 'string') selection.profile = first.name
+      } catch { /* Older gateways may not expose profiles.list. */ }
+    }
+    if (!selection.model || !selection.provider) {
+      try {
+        let options: ModelOptions
+        try { options = await this.modelOptions(sessionId) } catch (error) {
+          if (!sessionId) throw error
+          options = await this.modelOptions()
+        }
+        selection.model ??= options.model
+        selection.provider ??= options.provider
+      } catch { /* Keep any session.info fields that were available. */ }
+    }
+    return selection
+  }
+
+  async setModel(sessionId: string, provider: string, model: string, confirm = false): Promise<{ deferred?: boolean; confirm_required?: boolean; confirm_message?: string }> {
+    const result = object(await this.request('config.set', {
+      session_id: sessionId, key: 'model', value: `${model} --provider ${provider} --session`,
+      ...this.profileParams(),
+      ...(confirm ? { confirm_expensive_model: true } : {})
+    }))
+    return result ?? {}
+  }
+
+  async slash(sessionId: string, command: string): Promise<SlashResult> {
+    const match = /^\/([^\s/]+)(?:\s+([\s\S]*))?$/.exec(command)
+    if (!match) throw new Error('Invalid slash command.')
+    let result: Record<string, unknown> | undefined
+    try {
+      result = object(await this.request('slash.exec', { session_id: sessionId, command: command.slice(1), ...this.profileParams() }))
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      if (!/unknown method: slash\.exec|method not found|not handled|not a slash command/i.test(message)) throw error
+      result = object(await this.request('command.dispatch', {
+        session_id: sessionId, name: match[1].toLowerCase(), arg: match[2]?.trim() ?? '', ...this.profileParams()
+      }))
+    }
+    if (!result) throw new Error('Gateway returned an invalid slash command response.')
+    return result as SlashResult
+  }
+
+  async submit(sessionId: string, text: string, onDelta: (text: string) => void): Promise<{ text?: string; status?: string; error?: string }> {
+    let received = false
+    let resolveDone!: (value: { text?: string; status?: string; error?: string }) => void
+    let rejectDone!: (error: Error) => void
+    const done = new Promise<{ text?: string; status?: string; error?: string }>((resolve, reject) => { resolveDone = resolve; rejectDone = reject })
+    const timer = setTimeout(() => rejectDone(new Error('Timed out waiting for the gateway response.')), 30 * 60_000)
+    const off = this.onEvent(event => {
+      if (event.type === 'connection.closed') { rejectDone(new Error('Gateway disconnected during the response.')); return }
+      if (event.session_id !== sessionId) return
+      if (event.type === 'message.delta' && typeof event.payload?.text === 'string') {
+        received = true
+        onDelta(event.payload.text)
+      }
+      if (event.type === 'message.complete') {
+        const payload = event.payload ?? {}
+        resolveDone({
+          text: received ? undefined : typeof payload.text === 'string' ? payload.text : undefined,
+          status: typeof payload.status === 'string' ? payload.status : undefined,
+          error: typeof payload.error === 'string' ? payload.error : undefined
+        })
+      }
+    })
+    try {
+      const admission = this.request('prompt.submit', { session_id: sessionId, text, ...this.profileParams() }, 30 * 60_000)
+      await Promise.race([admission, done.then(() => undefined)])
+      return await done
+    } finally {
+      clearTimeout(timer)
+      off()
+    }
+  }
+
+  close(): void { this.socket.close() }
+}
