@@ -22,7 +22,7 @@ export type SlashResult = {
   message?: string
   notice?: string
 }
-export type GatewaySession = { sessionId: string; storedId: string; messageCount: number; resumed: boolean; replacedMissing: boolean; title?: string; revision?: number }
+export type GatewaySession = { sessionId: string; storedId: string; messageCount: number; resumed: boolean; replacedMissing: boolean; title?: string; revision?: number; inflight?: Record<string, unknown> }
 
 /** Narrow untrusted JSON values to plain object-like records before inspecting fields. */
 function object(value: unknown): Record<string, unknown> | undefined {
@@ -71,6 +71,8 @@ export class GatewayClient {
   private pending = new Map<number, Pending>()
   private listeners = new Set<(event: GatewayEvent) => void>()
   private profile?: string
+  private serverRequestHandler?: (method: string, params: Record<string, unknown>, signal: AbortSignal) => Promise<unknown>
+  private serverRequests = new Map<string, AbortController>()
 
   private constructor(socket: WebSocket, profile?: string) {
     this.socket = socket
@@ -142,6 +144,11 @@ export class GatewayClient {
     return () => this.listeners.delete(listener)
   }
 
+  /** Handle gateway-to-client requests when a frontend can answer them. */
+  onServerRequest(handler: (method: string, params: Record<string, unknown>, signal: AbortSignal) => Promise<unknown>): void {
+    this.serverRequestHandler = handler
+  }
+
   // Reject all outstanding RPCs and notify turn listeners when the socket becomes unusable.
   private failPending(error: Error): void {
     for (const [id, pending] of this.pending) {
@@ -149,6 +156,8 @@ export class GatewayClient {
       pending.reject(error)
       this.pending.delete(id)
     }
+    for (const controller of this.serverRequests.values()) controller.abort()
+    this.serverRequests.clear()
     for (const listener of this.listeners) listener({ type: 'connection.closed' })
   }
 
@@ -159,6 +168,10 @@ export class GatewayClient {
     if (!message) return
     if (message.method === 'event') {
       const params = object(message.params)
+      if (params?.type === 'request.cancel') {
+        const id = object(params.payload)?.id
+        if (typeof id === 'string') this.serverRequests.get(id)?.abort()
+      }
       if (typeof params?.type === 'string') {
         const gatewayEvent: GatewayEvent = {
           type: params.type,
@@ -171,7 +184,20 @@ export class GatewayClient {
     }
     // Interactive server requests are not implemented yet; answer promptly rather than hanging.
     if (typeof message.method === 'string' && 'id' in message) {
-      this.socket.send(JSON.stringify({ jsonrpc: '2.0', id: message.id, error: { code: -32601, message: 'Unsupported client request' } }))
+      const method = message.method
+      const id = message.id
+      const handler = this.serverRequestHandler
+      if (!handler) {
+        this.socket.send(JSON.stringify({ jsonrpc: '2.0', id, error: { code: -32601, message: 'Unsupported client request' } }))
+      } else {
+        const controller = new AbortController()
+        this.serverRequests.set(String(id), controller)
+        void handler(method, object(message.params) ?? {}, controller.signal).then(result => {
+          if (this.open && !controller.signal.aborted) this.socket.send(JSON.stringify({ jsonrpc: '2.0', id, result }))
+        }, error => {
+          if (this.open && !controller.signal.aborted) this.socket.send(JSON.stringify({ jsonrpc: '2.0', id, error: { code: -32603, message: error instanceof Error ? error.message : String(error) } }))
+        }).finally(() => { this.serverRequests.delete(String(id)) })
+      }
       return
     }
     if (typeof message.id !== 'number') return
@@ -202,7 +228,7 @@ export class GatewayClient {
   }
 
   /** Resume the saved durable ID when possible, otherwise recover or create a conversation. */
-  async session(savedId: string | undefined, title: string): Promise<GatewaySession> {
+  async session(savedId: string | undefined, title: string, strict = false): Promise<GatewaySession> {
     let missing = false
     if (savedId) {
       try {
@@ -215,13 +241,14 @@ export class GatewayClient {
             resumed: true,
             replacedMissing: false,
             title: snapshotTitle(resumed),
-            revision: typeof resumed.revision === 'number' ? resumed.revision : undefined
+            revision: typeof resumed.revision === 'number' ? resumed.revision : undefined,
+            inflight: object(resumed.inflight)
           }
         }
         throw new Error('Gateway returned an invalid session.resume response.')
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error)
-        if (!/not found|unknown session|no such session/i.test(message)) throw error
+        if (!/not found|unknown session|no such session/i.test(message) || strict) throw error
         missing = true
       }
     }
@@ -257,6 +284,13 @@ export class GatewayClient {
     return { sessionId: created.session_id, storedId: created.stored_session_id, messageCount: 0,
       resumed: false, replacedMissing: missing, title: snapshotTitle(created),
       revision: typeof created.revision === 'number' ? created.revision : undefined }
+  }
+
+  /** Return gateway transcript rows without interpreting remote paths or tool calls as local actions. */
+  async history(sessionId: string): Promise<Array<Record<string, unknown>>> {
+    const result = object(await this.request('session.history', { session_id: sessionId, ...this.profileParams() }))
+    if (!Array.isArray(result?.messages)) throw new Error('Gateway returned an invalid session history.')
+    return result.messages.map(object).filter((row): row is Record<string, unknown> => Boolean(row))
   }
 
   /** Rename a conversation with revision checking, falling back to the legacy title RPC. */

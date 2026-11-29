@@ -25,6 +25,25 @@ npm start
 
 At the prompt, run `.login https://hermes.example.com`, complete sign-in in your browser, and enter a message. Replace the example URL with your gateway's URL. For development, `npm run dev` starts the TypeScript client directly.
 
+## ACP editor integration
+
+Hermes Thin can act as an [Agent Client Protocol](https://agentclientprotocol.com/) agent for an ACP-compatible editor. The editor starts Hermes Thin locally over standard input and output; Hermes Thin connects to your remote Hermes gateway over its authenticated WebSocket. Hermes itself does not need to expose ACP over the network.
+
+First, run `hermes-thin` in a terminal and sign in with `.login`. Then configure your editor to launch this command and arguments (the exact configuration format depends on the editor):
+
+```json
+{
+  "command": "hermes-thin",
+  "args": ["--acp", "--gateway", "home"]
+}
+```
+
+Use the name of a saved gateway for `home`. You can omit `--gateway` to use the active gateway from the selected local session, or the only saved gateway. `--profile <name>`, `--session <name>` and `--configPath <path>` also work; `--session` selects the local gateway preference, not an existing ACP conversation. The saved gateway profile is used unless overridden. Token-based gateways need the same `HERMES_SESSION_TOKEN` or gateway-specific environment variable as the terminal client, provided to the editor process.
+
+Each new ACP session creates a separate remote conversation. ACP session reload reconnects to the same gateway, profile, and durable conversation and replays available text, reasoning, and tool history to the editor. The editor must use the original workspace path. ACP model and profile selection remain startup options. Text responses, reasoning, tool activity, cancellation and gateway approval prompts are forwarded to the editor. Images in prompts are uploaded to the gateway; local text file references are read through the editor's `fs/read_text_file` capability and uploaded. Other resource links are sent as URLs.
+
+The editor workspace and remote Hermes machine have separate filesystems. The editor's working directory is not mapped to a remote directory, and remote tools do not automatically read or edit local workspace files. Client-provided MCP servers and additional workspace directories are not supported. Gateway requests for clarification, secrets, sudo, and desktop-specific actions are also not supported by this bridge.
+
 ## Commands
 
 | Command | Action |
@@ -38,6 +57,7 @@ At the prompt, run `.login https://hermes.example.com`, complete sign-in in your
 | `.exit` | Exit the client. |
 | `.file <path>` | Display a remote text file. |
 | `.help` | Show available commands. |
+| `.history [text]` | Show the current conversation or search its messages. |
 | `.login` | List saved gateways and mark the active gateway with `*`. |
 | `.login <url>` | Add and sign in to a gateway. |
 | `.login <name> <url>` | Add a gateway with a chosen name. |
@@ -75,7 +95,7 @@ At startup and after changing gateways, profiles, sessions, or models, the app s
 ## Profiles and models
 
 - `.profile` lists profiles on the active gateway; `.profile <name>` switches profiles. The choice is saved per gateway.
-- `.model` lists available models; `.model <name>` switches the current chat session's model. An asterisk marks the active selection.
+- `.model` shows the active gateway, profile, and model, then lists available models; `.model <name>` switches the current chat session's model. An asterisk marks the active selection.
 
 If multiple providers offer the same model, use `.model <provider>:<model>`. If the gateway requests confirmation, rerun the command with `--confirm`.
 
@@ -95,7 +115,7 @@ Use `/title New Name` to rename the current conversation. Its remote session ID 
 - Relaunch with the old name to start a new conversation on that gateway and profile. Conversations on other gateways retain their lookup names.
 - An existing conversation with the requested title on the same gateway and profile prevents the rename.
 
-The client saves the gateway's durable session ID and reports the number of restored messages on resume. If an older saved runtime ID can no longer be found, it reports that a new conversation was started. Previous `thin-default` conversations remain accessible with `--session "thin-default"` or `.session thin-default`.
+The client saves the gateway's durable session ID and displays available conversation history when resuming in a terminal. Set `showHistoryOnResume` to `false` in `config.json` to turn off this automatic display; `.history` remains available. Use `.history` to display it again or `.history <text>` to filter messages case-insensitively. If an older saved runtime ID can no longer be found, it reports that a new conversation was started. Previous `thin-default` conversations remain accessible with `--session "thin-default"` or `.session thin-default`.
 
 ### Input and output
 
@@ -104,6 +124,12 @@ The client saves the gateway's durable session ID and reports the number of rest
 - Use your terminal's copy and paste shortcuts. In terminals supporting bracketed paste, multi-line text appears as a placeholder and is sent as one message with its line breaks intact.
 
 Responses render as terminal Markdown, including headings, emphasis, lists, links, tables, and code blocks. The completed response is formatted after it arrives; activity remains visible while Hermes works. HTTP and HTTPS links are clickable in terminals that support hyperlinks.
+
+### Interrupt, steer, and gateway questions
+
+While Hermes is working, press **Ctrl+C** to request an interrupt. You can also type a correction and press Enter to steer the current turn; the gateway determines whether it can accept the correction. Steering requires gateway support and is not automatically retried.
+
+When the gateway asks for approval or clarification, answer the prompt in the terminal. Approval defaults to deny. Supported sudo, secret, and vault prompts hide your input. A gateway-withdrawn request is cancelled locally. These prompts require an interactive terminal.
 
 ### Activity
 
@@ -160,10 +186,11 @@ App data is stored in `~/.hermes-thin` by default:
 
 | File | Contents |
 | --- | --- |
-| `config.json` | Display color settings. |
+| `config.json` | Display and color settings. |
 | `state.json` | Named gateway registry and selected profiles. |
 | `auth.json` | Browser sign-in tokens, stored with owner-only file permissions. |
 | `sessions/` | Local session records, gateway session IDs, and active gateways. |
+| `acp-sessions/` | ACP session IDs and their remote gateway, profile, and workspace mapping. |
 
 Existing single-gateway files are read and migrated when the registry is next saved. Use `--configPath <path>` to select another data directory; relative paths resolve from the current directory and `~/` expands to your home directory.
 
@@ -173,10 +200,14 @@ The app creates `config.json` on first launch. Its defaults are:
 
 ```json
 {
+  "showHistoryOnResume": true,
   "colors": {
     "sessionTitle": "magenta",
     "command": "green",
     "activity": "darkYellow",
+    "gatewayStatus": "green",
+    "profileStatus": "cyan",
+    "modelStatus": "brightCyan",
     "heading1": "brightCyan",
     "heading": "cyan",
     "markdownCode": "yellow",
@@ -200,6 +231,7 @@ npm start -- --gateway home --profile work --session "My project" --configPath ~
 
 | Option | Purpose |
 | --- | --- |
+| `--acp` | Run the ACP stdio bridge for an editor. |
 | `--gateway <name>` | Select a saved gateway by name. |
 | `--profile <name>` | Select a profile; the gateway is contacted to validate it. Use `--profile=` for the primary profile. |
 | `--session <name>` | Select a session; defaults to `Hermes Thin`. |
@@ -210,7 +242,9 @@ If `--gateway` is omitted, the session's active gateway is used. Startup options
 
 ## Gateway connection
 
-The client requests a fresh WebSocket ticket for browser sign-in and connects to `/api/ws` using JSON-RPC. It submits prompts and formats responses after they complete. Gateway requests for approvals, secrets, and clarifications are not yet handled by this client; those turns may fail rather than wait for input.
+The client requests a fresh WebSocket ticket for browser sign-in and connects to `/api/ws` using JSON-RPC. It submits prompts and formats responses after they complete. Supported terminal requests include approval, clarification, sudo, secret, and selected vault prompts; desktop-specific requests remain unsupported.
+
+If a connection drops during a turn, Hermes Thin attempts to reconnect and resume the same durable session. It never automatically resends the prompt. If Hermes reports an in-flight response, the recovered partial text and its status are shown; live streaming is not reattached, so use `.history` to check the final result. If the gateway cannot confirm the outcome, inspect the conversation before resending. Reconnection depends on the gateway remaining available and supporting session resume.
 
 ## Build
 

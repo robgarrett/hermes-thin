@@ -9,14 +9,15 @@ import { parseArgs } from './cli.js'
 import { createStorage, gatewaySessionKey, type SavedGateway } from './storage.js'
 import { browserLogin, detectSignIn, refreshNativeAuth, verifyNativeAuth, type NativeAuth } from './auth.js'
 import { GatewayClient, type GatewayEvent, type ModelOptions } from './gateway.js'
-import { loadColors } from './colors.js'
+import { loadColors, loadHistoryOnResume } from './colors.js'
 import { createMarkdownRenderer } from './markdown.js'
 import { createStatusReporter } from './status.js'
 import { downloadRemoteFile, readRemoteText } from './open.js'
 import { createPasteInput } from './paste.js'
 import { attachFile, clipboardImage, localAttachmentPath, type Attachment } from './attachments.js'
+import { runAcp } from './acp.js'
 
-const dotCommands = new Set(['.help', '.login', '.logout', '.use', '.profile', '.session', '.model', '.activity', '.file', '.download', '.attach', '.attachments', '.detach', '.paste', '.exit', '.bye', '.quit', '.version'])
+const dotCommands = new Set(['.help', '.login', '.logout', '.use', '.profile', '.session', '.model', '.activity', '.file', '.download', '.attach', '.attachments', '.detach', '.paste', '.exit', '.bye', '.quit', '.version', '.history'])
 const colorEnabled = Boolean(stdout.isTTY && process.env.TERM !== 'dumb' && !('NO_COLOR' in process.env))
 
 /** Normalize saved gateway URLs and reject credentials or URL components the client cannot scope. */
@@ -64,12 +65,14 @@ function tokenFor(name: string): string | undefined {
 async function main(): Promise<void> {
   const options = parseArgs(process.argv.slice(2))
   if (options.help) {
-    stdout.write('Usage: hermes-thin [--gateway name] [--profile name] [--session "name"] [--configPath path]\n')
+    stdout.write('Usage: hermes-thin [--acp] [--gateway name] [--profile name] [--session "name"] [--configPath path]\n')
     return
   }
+  if (options.acp) { await runAcp(options); return }
   const storage = createStorage(options.configPath)
   await storage.initialize()
   const colors = await loadColors(storage.dataDir, colorEnabled)
+  const showHistoryOnResume = await loadHistoryOnResume(storage.dataDir)
   const renderMarkdown = createMarkdownRenderer(colors, colorEnabled)
   const statusReporter = createStatusReporter(stdout)
   function colorCommand(line: string): string {
@@ -136,6 +139,8 @@ async function main(): Promise<void> {
   const terminalState: { current?: ReturnType<typeof createInterface> } = {}
   let titleUpdate = Promise.resolve()
   let showActivity = true
+  let activeTurn: { client: GatewayClient; sessionId: string; profile?: string } | undefined
+  let secretPrompt = false
   const attachmentQueues = new Map<string, Attachment[]>()
   // Pending attachments belong to a specific local session and gateway/profile combination.
   function queueKey(): string { return JSON.stringify([activeSessionKey(), session.name]) }
@@ -200,6 +205,9 @@ async function main(): Promise<void> {
       await storage.saveAuths(auths)
     }
     const next = await GatewayClient.connect(gateway, auth, tokenFor(gateway.name))
+    next.onServerRequest(answerGatewayRequest)
+    // The socket preserves request order. Do not block older gateways that ignore this method.
+    void next.request('client.capabilities', { server_requests: true }, 2000).catch(() => undefined)
     // Ignore events from old sockets or other sessions when tracking remote title changes.
     next.onEvent(event => {
       if (client !== next) return
@@ -258,6 +266,16 @@ async function main(): Promise<void> {
       stdout.write('The previously saved gateway session could not be found. Started a new conversation.\n')
     } else if (remote.resumed) {
       stdout.write(`Resumed Hermes session (${remote.messageCount} messages).\n`)
+      if (showHistoryOnResume && stdin.isTTY && remote.messageCount) {
+        try {
+          let displayed = false
+          for (const row of await connected.history(remote.sessionId)) {
+            const content = typeof row.content === 'string' ? row.content : typeof row.text === 'string' ? row.text : ''
+            if (content && (row.role === 'user' || row.role === 'assistant')) { stdout.write(`\n${String(row.role)}:\n${renderMarkdown(content)}\n`); displayed = true }
+          }
+          if (displayed) stdout.write('\n')
+        } catch (error) { stdout.write(`Could not load conversation history: ${error instanceof Error ? error.message : String(error)}\n`) }
+      }
     }
     return remote.sessionId
   }
@@ -266,19 +284,19 @@ async function main(): Promise<void> {
   async function showSelection(): Promise<void> {
     const gateway = gateways.find(item => item.url === activeUrl)
     if (!gateway) {
-      stdout.write('Gateway: none\nProfile: unavailable\nModel: unavailable\n')
+      stdout.write(`Gateway: ${colors.gatewayStatus('none')}\nProfile: ${colors.profileStatus('unavailable')}\nModel: ${colors.modelStatus('unavailable')}\n`)
       return
     }
-    stdout.write(`Gateway: ${gateway.name}\n`)
+    stdout.write(`Gateway: ${colors.gatewayStatus(gateway.name)}\n`)
     try {
       const connected = await connection()
       const saved = session.gatewaySessions?.[gatewaySessionKey(gateway)]
       const id = saved ? await remoteSession(gateway, connected) : undefined
       const selection = await connected.currentSelection(id)
-      stdout.write(`Profile: ${selection.profile ?? gateway.profile ?? 'unknown'}\n`)
-      stdout.write(`Model: ${selection.model ? `${selection.provider ? `${selection.provider}:` : ''}${selection.model}` : 'unknown'}\n`)
+      stdout.write(`Profile: ${colors.profileStatus(selection.profile ?? gateway.profile ?? 'unknown')}\n`)
+      stdout.write(`Model: ${colors.modelStatus(selection.model ? `${selection.provider ? `${selection.provider}:` : ''}${selection.model}` : 'unknown')}\n`)
     } catch (error) {
-      stdout.write(`Profile: ${gateway.profile ?? 'unknown'}\nModel: unavailable\n`)
+      stdout.write(`Profile: ${colors.profileStatus(gateway.profile ?? 'unknown')}\nModel: ${colors.modelStatus('unavailable')}\n`)
       stdout.write(`Could not get gateway selection: ${error instanceof Error ? error.message : String(error)}\n`)
     }
   }
@@ -303,6 +321,31 @@ async function main(): Promise<void> {
     if (matches.length === 1) return matches[0]
     if (matches.length > 1) throw new Error(`Model is available from multiple providers. Use .model <provider>:${requested}.`)
     throw new Error(`Unknown model: ${requested}. Use .model <provider>:<model> with an available model.`)
+  }
+
+  /** Reattach after a dropped socket without ever replaying a possibly admitted prompt. */
+  async function recoverTurn(storedId: string | undefined): Promise<void> {
+    if (!storedId) { stdout.write('The prompt outcome is unknown; no durable session ID was available.\n'); return }
+    stdout.write('Connection lost. Reconnecting without resending your message...\n')
+    let last: unknown
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (attempt) await new Promise(resolve => setTimeout(resolve, 500 * 2 ** (attempt - 1)))
+      try {
+        const next = await connection()
+        const resumed = await next.session(storedId, session.name, true)
+        attachedSessionId = resumed.sessionId; attachedStoredId = resumed.storedId; attachedRevision = resumed.revision
+        stdout.write('Reconnected to the same Hermes session.\n')
+        const inflight = resumed.inflight
+        if (inflight) {
+          if (typeof inflight.assistant === 'string' && inflight.assistant) stdout.write(`${renderMarkdown(inflight.assistant)}\n`)
+          stdout.write(inflight.streaming === true ? 'Hermes is still working. Use .history to check the result.\n' : 'The last turn did not finish normally; use .history to inspect it.\n')
+        } else {
+          stdout.write('The prompt outcome could not be confirmed. Use .history before deciding whether to resend.\n')
+        }
+        return
+      } catch (error) { last = error; closeConnection() }
+    }
+    stdout.write(`Reconnection failed: ${last instanceof Error ? last.message : String(last)}. The prompt outcome is unknown; it was not resent.\n`)
   }
 
   /** Stage queued attachments, submit a prompt, and render activity and the completed response. */
@@ -359,6 +402,7 @@ async function main(): Promise<void> {
         .map(([key, value]) => `${key}: ${typeof value === 'string' ? value : JSON.stringify(value)}`).join(' | ')
       stdout.write(`${colors.activity(`[${event.type}]${details ? ` ${details}` : ''}`)}\n`)
     }
+    activeTurn = { client: connected, sessionId: id, profile: activeGateway().profile }
     try {
       // Buffer response deltas until completion so multi-line Markdown can be rendered consistently.
       const response = await connected.submit(id, submitText, delta => {
@@ -373,8 +417,9 @@ async function main(): Promise<void> {
     } catch (error) {
       lineBreak()
       if (answer) stdout.write(`${renderMarkdown(answer)}\n`)
+      if (!connected.open) { await recoverTurn(attachedStoredId); return }
       throw error
-    }
+    } finally { activeTurn = undefined }
   }
 
   /** Execute gateway slash commands, expanding aliases and handling send/skill directives. */
@@ -445,6 +490,64 @@ async function main(): Promise<void> {
     completer: (line: string): [string[], string] => /^\.[^\s]*$/.test(line)
       ? [[...dotCommands].filter(command => command.startsWith(line)).sort(), line] : [[], line]
   })
+  /** Read a gateway question using the existing readline editor without echoing credentials. */
+  async function ask(question: string, signal: AbortSignal, secret = false): Promise<string> {
+    if (signal.aborted) throw new Error('Gateway request withdrawn.')
+    const mutable = terminal as unknown as { _writeToOutput: (text: string) => void; history: string[] }
+    const original = mutable._writeToOutput
+    if (secret) { secretPrompt = true; mutable._writeToOutput = () => undefined; stdout.write(question) }
+    try {
+      return await new Promise<string>((resolve, reject) => {
+        const abort = (): void => reject(new Error('Gateway request withdrawn.'))
+        signal.addEventListener('abort', abort, { once: true })
+        terminal.question(secret ? '' : question, { signal }, answer => {
+          signal.removeEventListener('abort', abort)
+          if (secret && mutable.history[0] === answer) mutable.history.shift()
+          resolve(answer)
+        })
+      })
+    } finally { if (secret) { mutable._writeToOutput = original; secretPrompt = false; stdout.write('\n') } }
+  }
+
+  /** Translate gateway questions to explicit terminal responses, never approving by default. */
+  async function answerGatewayRequest(method: string, request: Record<string, unknown>, signal: AbortSignal): Promise<unknown> {
+    if (!stdin.isTTY) throw new Error('Gateway questions require an interactive terminal.')
+    if (method === 'approval') {
+      const choices = Array.isArray(request.choices) && request.choices.length ? request.choices.filter((v): v is string => typeof v === 'string' && ['once', 'session', 'always', 'deny'].includes(v)) : ['once', 'deny']
+      stdout.write(`\nApproval requested: ${String(request.description ?? '')}\n${String(request.command ?? request.path ?? request.host ?? '')}\n`)
+      const choice = (await ask(`Choose ${choices.join('/')} [deny]: `, signal)).trim().toLowerCase()
+      return { choice: choices.includes(choice) ? choice : 'deny' }
+    }
+    if (method === 'clarify') {
+      const questions = Array.isArray(request.questions) ? request.questions : undefined
+      const askOne = async (q: Record<string, unknown>): Promise<string> => {
+        const choices = Array.isArray(q.choices) ? ` (${q.choices.join(', ')})` : ''
+        return ask(`\n${String(q.question ?? 'Question')}${choices}: `, signal)
+      }
+      if (!questions) return { answer: await askOne(request) }
+      const answers: Record<string, string> = {}
+      for (const q of questions) if (typeof q === 'object' && q !== null && typeof q.qid === 'string') answers[q.qid] = await askOne(q as Record<string, unknown>)
+      return { answers }
+    }
+    if (['sudo', 'secret', 'vault.code', 'vault.unlock_prompt'].includes(method)) {
+      const label = String(request.prompt ?? request.description ?? request.command ?? request.env_var ?? method)
+      return { value: await ask(`\n${label}: `, signal, true) }
+    }
+    throw new Error(`Gateway request ${method} is not supported.`)
+  }
+
+  /** Steer only the currently running execution; never retry an ambiguous correction. */
+  async function steerActiveTurn(text: string): Promise<void> {
+    const turn = activeTurn
+    if (!turn) return
+    try {
+      const info = await turn.client.request('session.info', { session_id: turn.sessionId, ...(turn.profile ? { profile: turn.profile } : {}) }) as Record<string, unknown>
+      const generation = info.execution_generation ?? (typeof info.inflight === 'object' && info.inflight !== null ? (info.inflight as Record<string, unknown>).execution_generation : undefined)
+      const result = await turn.client.request('session.steer', { session_id: turn.sessionId, text, ...(turn.profile ? { profile: turn.profile } : {}), ...(generation !== undefined ? { execution_generation: generation } : {}) })
+      stdout.write(`\nSteer: ${JSON.stringify(result)}\n`)
+    } catch (error) { stdout.write(`\nCould not steer: ${error instanceof Error ? error.message : String(error)}\n`) }
+  }
+
   // Clipboard reads are asynchronous, so remember the destination scope before reading.
   inputStream.on('clipboard-image', () => {
     try { activeGateway() } catch (error) {
@@ -476,7 +579,7 @@ async function main(): Promise<void> {
     inputStream.on('keypress', (_character, key: { name?: string }) => {
       if (key?.name === 'return' || key?.name === 'enter' || key?.name === 'escape') return
       queueMicrotask(() => {
-        if (closed) return
+        if (closed || secretPrompt) return
         const position = terminal.getCursorPos()
         const mutableTerminal = terminal as unknown as { cursor: number }
         const cursor = mutableTerminal.cursor
@@ -494,8 +597,30 @@ async function main(): Promise<void> {
   }
   if (stdin.isTTY) terminal.prompt()
 
-  // Readline yields one submitted line at a time. Expand multi-line paste placeholders before dispatch.
-  for await (const line of terminal) {
+  // Route lines entered during a running turn to steering rather than queueing a second chat.
+  const lineQueue: string[] = []
+  let wakeLine: (() => void) | undefined
+  let ended = false
+  terminal.on('line', line => {
+    if (stdin.isTTY && activeTurn) {
+      const text = line.trim()
+      if (text) void steerActiveTurn(text)
+    } else { lineQueue.push(line); wakeLine?.() }
+  })
+  terminal.on('close', () => { ended = true; wakeLine?.() })
+  terminal.on('SIGINT', () => {
+    if (activeTurn) void activeTurn.client.request('session.interrupt', { session_id: activeTurn.sessionId, ...(activeTurn.profile ? { profile: activeTurn.profile } : {}) })
+      .then(() => stdout.write('\nInterrupt requested.\n'), error => stdout.write(`\nCould not interrupt: ${error instanceof Error ? error.message : String(error)}\n`))
+    else terminal.close()
+  })
+  async function* lines(): AsyncGenerator<string> {
+    while (!ended || lineQueue.length) {
+      if (lineQueue.length) yield lineQueue.shift()!
+      else await new Promise<void>(resolve => { wakeLine = resolve })
+      wakeLine = undefined
+    }
+  }
+  for await (const line of lines()) {
     const input = (pasteInput?.expand(line) ?? line).trim()
     const [command, ...args] = input.split(/\s+/)
 
@@ -505,8 +630,22 @@ async function main(): Promise<void> {
         case '':
           break
         case '.help':
-          stdout.write('.activity [on|off]      Toggle reasoning and tool activity\n.attach <local path>    Queue a file or image\n.attachments            List queued attachments\n.bye                    Exit\n.detach <number|all>    Remove queued attachments\n.download <path> [--to <local path>]  Download a remote file\n.exit                   Exit\n.file <path>            View a remote text file\n.help                   Show commands\n.login                  List saved gateways (* marks active)\n.login <url>            Add gateway using its host as the name\n.login <name> <url>     Add a named gateway\n.login <saved-name>     Reauthenticate a saved gateway\n.logout <name>          Forget one gateway\n.model                  List models (* marks active)\n.model <name>           Switch this session to a model\n.paste                  Queue a clipboard image\n.profile                List profiles (* marks active)\n.profile <name>         Select a profile\n.quit                   Exit\n.session                List saved sessions on this gateway and profile\n.session <name>         Switch to or create a session\n.use <name>             Select gateway for chat\n.version                Show the opening header\n/name [args]            Run a Hermes slash command\n'.split('\n').map(colorCommand).join('\n'))
+          stdout.write('.activity [on|off]      Toggle reasoning and tool activity\n.attach <local path>    Queue a file or image\n.attachments            List queued attachments\n.bye                    Exit\n.detach <number|all>    Remove queued attachments\n.download <path> [--to <local path>]  Download a remote file\n.exit                   Exit\n.file <path>            View a remote text file\n.help                   Show commands\n.history [text]         Show or search conversation history\n.login                  List saved gateways (* marks active)\n.login <url>            Add gateway using its host as the name\n.login <name> <url>     Add a named gateway\n.login <saved-name>     Reauthenticate a saved gateway\n.logout <name>          Forget one gateway\n.model                  List models (* marks active)\n.model <name>           Switch this session to a model\n.paste                  Queue a clipboard image\n.profile                List profiles (* marks active)\n.profile <name>         Select a profile\n.quit                   Exit\n.session                List saved sessions on this gateway and profile\n.session <name>         Switch to or create a session\n.use <name>             Select gateway for chat\n.version                Show the opening header\n/name [args]            Run a Hermes slash command\n'.split('\n').map(colorCommand).join('\n'))
           break
+        case '.history': {
+          const gateway = activeGateway()
+          const connected = await connection()
+          const id = await remoteSession(gateway, connected)
+          const filter = input.slice(command.length).trim().toLowerCase()
+          const rows = await connected.history(id)
+          let displayed = false
+          for (const row of rows) {
+            const content = typeof row.content === 'string' ? row.content : typeof row.text === 'string' ? row.text : ''
+            if (content && (!filter || content.toLowerCase().includes(filter))) { stdout.write(`\n${String(row.role ?? 'message')}:\n${renderMarkdown(content)}\n`); displayed = true }
+          }
+          if (displayed) stdout.write('\n')
+          break
+        }
         case '.version':
           showHeader()
           break
@@ -760,7 +899,9 @@ async function main(): Promise<void> {
             const options = await connected.modelOptions(modelSessionId)
             const choices = options.providers.flatMap(provider => (provider.models ?? []).map(model => ({ provider: provider.slug, model })))
             const matches = choices.filter(choice => choice.model === current.model && (!current.provider || choice.provider === current.provider))
-            stdout.write(`Profile: ${current.profile ?? gateway.profile ?? 'unknown'}\n`)
+            stdout.write(`Gateway: ${colors.gatewayStatus(gateway.name)}\n`)
+            stdout.write(`Profile: ${colors.profileStatus(current.profile ?? gateway.profile ?? 'unknown')}\n`)
+            stdout.write(`Model: ${colors.modelStatus(current.model ? `${current.provider ? `${current.provider}:` : ''}${current.model}` : 'unknown')}\n`)
             stdout.write('Models:\n')
             for (const choice of choices) {
               const active = matches.length === 1 && choice === matches[0]

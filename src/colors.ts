@@ -6,7 +6,7 @@ const codes: Record<string, number> = {
   brightBlack: 90, brightRed: 91, brightGreen: 92, brightYellow: 93, brightBlue: 94,
   brightMagenta: 95, brightCyan: 96, brightWhite: 97
 }
-const defaults = { sessionTitle: 'magenta', command: 'green', activity: 'darkYellow', heading: 'cyan', heading1: 'brightCyan',
+const defaults = { sessionTitle: 'magenta', command: 'green', activity: 'darkYellow', gatewayStatus: 'green', profileStatus: 'cyan', modelStatus: 'brightCyan', heading: 'cyan', heading1: 'brightCyan',
   markdownCode: 'yellow', markdownLink: 'blue', markdownQuote: 'brightBlack' }
 
 export type Colors = Record<keyof typeof defaults, (text: string) => string>
@@ -14,7 +14,7 @@ export type Colors = Record<keyof typeof defaults, (text: string) => string>
 export async function loadColors(dataDir: string, enabled: boolean): Promise<Colors> {
   const path = join(dataDir, 'config.json')
   try {
-    await writeFile(path, `${JSON.stringify({ colors: defaults }, null, 2)}\n`, { flag: 'wx', mode: 0o600 })
+    await writeFile(path, `${JSON.stringify({ showHistoryOnResume: true, colors: defaults }, null, 2)}\n`, { flag: 'wx', mode: 0o600 })
   } catch (error) {
     if (!(error && typeof error === 'object' && 'code' in error && error.code === 'EEXIST')) throw error
   }
@@ -32,7 +32,18 @@ export async function loadColors(dataDir: string, enabled: boolean): Promise<Col
     }
     return text => enabled && value !== 'none' ? `\x1b[${codes[value]}m${text}\x1b[39m` : text
   }
-  return { sessionTitle: color('sessionTitle'), command: color('command'), activity: color('activity'), heading: color('heading'),
+  return { sessionTitle: color('sessionTitle'), command: color('command'), activity: color('activity'),
+    gatewayStatus: color('gatewayStatus'), profileStatus: color('profileStatus'), modelStatus: color('modelStatus'), heading: color('heading'),
     heading1: color('heading1'), markdownCode: color('markdownCode'), markdownLink: color('markdownLink'),
     markdownQuote: color('markdownQuote') }
+}
+
+/** Read the automatic transcript display preference; older configurations default to enabled. */
+export async function loadHistoryOnResume(dataDir: string): Promise<boolean> {
+  const path = join(dataDir, 'config.json')
+  const config: unknown = JSON.parse(await readFile(path, 'utf8'))
+  if (!config || typeof config !== 'object' || Array.isArray(config)) throw new Error(`Invalid config file: ${path}`)
+  if (!('showHistoryOnResume' in config)) return true
+  if (typeof config.showHistoryOnResume !== 'boolean') throw new Error(`Invalid showHistoryOnResume in ${path}.`)
+  return config.showHistoryOnResume
 }
