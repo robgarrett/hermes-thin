@@ -18,6 +18,7 @@ export type SessionRecord = {
   activeGateway?: string
   gatewaySessions?: Record<string, string>
   gatewayTitles?: Record<string, string>
+  gatewayProjectCwds?: Record<string, string>
 }
 
 /** Expand the default, home-relative, or working-directory-relative data directory. */
@@ -161,6 +162,10 @@ export function createStorage(dataDir: string) {
             Object.values(record.gatewayTitles).some(value => typeof value !== 'string'))) {
           throw new Error(`Invalid session file: ${path}`)
         }
+        if ('gatewayProjectCwds' in record && (typeof record.gatewayProjectCwds !== 'object' || record.gatewayProjectCwds === null ||
+            Object.values(record.gatewayProjectCwds).some(value => typeof value !== 'string'))) {
+          throw new Error(`Invalid session file: ${path}`)
+        }
         return record as SessionRecord
       } catch (error) {
         if (!isMissing(error)) throw error
@@ -234,16 +239,19 @@ export function createStorage(dataDir: string) {
       const moved: SessionRecord = {
         ...target, activeGateway: activeGatewayUrl,
         gatewaySessions: { ...target.gatewaySessions, [gatewayUrl]: storedId },
-        gatewayTitles: { ...target.gatewayTitles, [gatewayUrl]: title }
+        gatewayTitles: { ...target.gatewayTitles, [gatewayUrl]: title },
+        ...(record.gatewayProjectCwds?.[gatewayUrl] ? { gatewayProjectCwds: { ...target.gatewayProjectCwds, [gatewayUrl]: record.gatewayProjectCwds[gatewayUrl] } } : {})
       }
       // Only the renamed gateway/profile moves; other conversations remain under the old name.
       const remainingSessions = { ...record.gatewaySessions }
       const remainingTitles = { ...record.gatewayTitles }
+      const remainingProjectCwds = { ...record.gatewayProjectCwds }
       delete remainingSessions[gatewayUrl]
       delete remainingTitles[gatewayUrl]
+      delete remainingProjectCwds[gatewayUrl]
       const source: SessionRecord = {
         ...record, activeGateway: record.activeGateway === activeGatewayUrl ? undefined : record.activeGateway,
-        gatewaySessions: remainingSessions, gatewayTitles: remainingTitles
+        gatewaySessions: remainingSessions, gatewayTitles: remainingTitles, gatewayProjectCwds: remainingProjectCwds
       }
       await this.saveSession(moved)
       await this.saveSession(source)

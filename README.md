@@ -68,9 +68,14 @@ The editor workspace and remote Hermes machine have separate filesystems. The ed
 | `.paste` | Queue a PNG image from the clipboard. |
 | `.profile` | List profiles for the active gateway, with `*` marking the active one. |
 | `.profile <name>` | Select a profile. |
+| `.project` | List projects and their folders on the current gateway and profile. |
+| `.project create <name>` | Create a remote Hermes project. |
+| `.project add-folder <project> <remote path>` | Add a remote folder to a project. |
+| `.project use <project>` | Associate the current session with a project. |
 | `.quit` | Exit the client. |
 | `.session` | List sessions for the active gateway and profile. |
 | `.session <name>` | Switch to or create a named session. |
+| `.status` | Show the active gateway, profile, model, session, and associated project. |
 | `.use <name>` | Select a gateway. |
 | `.version` | Show the opening header. |
 
@@ -90,7 +95,7 @@ Hermes chooses the sign-in provider or displays its own chooser. The client read
 - **Browser sign-in:** A gateway advertising `native_pkce` opens your browser.
 - **Session token:** Set `HERMES_SESSION_TOKEN`, or a gateway-specific variable such as `HERMES_SESSION_TOKEN_HOMELAB` for a gateway named `homelab`. Environment tokens are not saved to disk.
 
-At startup and after changing gateways, profiles, sessions, or models, the app shows the active gateway, profile, and model. If the gateway is unavailable, it shows what it can determine and reports the connection error.
+At startup and after changing gateways, profiles, sessions, or models, the app shows the active gateway, profile, and model. After switching profiles, sessions, or models, it also shows the session and associated project when available. If the gateway is unavailable, it shows what it can determine and reports the connection error.
 
 ## Profiles and models
 
@@ -101,9 +106,9 @@ If multiple providers offer the same model, use `.model <provider>:<model>`. If 
 
 ## Sessions and chat
 
-The default session is **Hermes Thin**. The prompt shows its name, for example `Hermes Thin>`. Type a message and press Enter to chat with the active gateway.
+The default session is **Hermes Thin**. The prompt shows its name, for example `Hermes Thin>`. When the session belongs to a project, the prompt shows the project and session, for example `My Project/Hermes Thin>`. Type a message and press Enter to chat with the active gateway.
 
-Use `.session` to list sessions saved for the current gateway and profile. The current session is marked with `*`. Use `.session <name>` to switch to a saved conversation or select a new name; names can contain spaces. A new conversation is created when you send its first message.
+Use `.session` to list sessions saved for the current gateway and profile. Switching sessions displays the gateway, profile, model, session, and associated project when available. The current session is marked with `*`. Use `.session <name>` to switch to a saved conversation or select a new name; names can contain spaces. A new conversation is created when you send its first message.
 
 Switching gateways or profiles selects the `Hermes Thin` session. Each gateway and profile keeps a separate conversation for that name. Use `.session <name>` afterward to select another session.
 
@@ -140,6 +145,21 @@ Reasoning, thinking, status, tool, skill, and subagent events are displayed by d
 Enter Hermes commands as `/name [args]`. Most are sent to the gateway through `slash.exec`, with `command.dispatch` used when needed. `/model` works like `.model`, and `/quit` or `/exit` closes the client.
 
 The client prints command output and submits expanded skill and send directives to the current conversation. Commands requiring a dedicated TUI interaction may be refused; prefill directives are shown as drafts to copy and edit. `/title` uses the gateway's revision-checked rename operation, or `session.title` on older gateways without revisions.
+
+## Projects
+
+Projects are stored by Hermes on the current gateway and profile. List projects, create one, add a folder on the **remote gateway machine**, and move the current conversation into it:
+
+```text
+.project
+.project create "My Project"
+.project add-folder "My Project" "/home/hermes/My Project"
+.project use "My Project"
+```
+
+Quote names or paths containing spaces. Projects can also be selected by their slug or ID. The first folder added becomes the project's primary folder; additional folders are listed but do not replace the primary folder. Use an absolute remote path or a path beginning with `~/`. The path is registered with Hermes; the gateway may not verify that it exists until the session uses it.
+
+`.project use` changes the current session's remote working directory to the project's primary folder. An existing conversation keeps its session ID and history; a new session starts in that folder. The gateway stores the workspace with the conversation so it follows the session when resumed. Other gateway/profile sessions remain separate. The gateway must support project operations and workspace changes, and it may reject a move if the session is busy or the remote folder is unavailable. ACP sessions are managed separately and are not affected by these terminal commands.
 
 ## Files and images
 
@@ -208,6 +228,7 @@ The app creates `config.json` on first launch. Its defaults are:
     "gatewayStatus": "green",
     "profileStatus": "cyan",
     "modelStatus": "brightCyan",
+    "projectStatus": "brightYellow",
     "heading1": "brightCyan",
     "heading": "cyan",
     "markdownCode": "yellow",
@@ -256,7 +277,7 @@ npm start
 `npm run build` runs the Gulp sequence `clean → lint → compile`, then records the package version and build year for the startup banner. `npm start` runs that same build sequence, then launches the app. Startup options still work with `npm start -- --session "work chat" --configPath ~/hermes-thin-data`.
 
 Use `npm run lint` to check the TypeScript source and `npm run clean` to remove compiled output from `dist/` individually.
-Use `npm test` to build and verify that `/title` moves the lookup name while preserving the conversation under its new title.
+Use `npm test` to build and run the automated suite. Gateway and authentication tests use local mocks and do not connect to a real Hermes gateway. The interactive terminal test uses Python 3’s `pty` module and is skipped if it is unavailable.
 
 ## Publishing
 

@@ -16,8 +16,9 @@ import { downloadRemoteFile, readRemoteText } from './open.js'
 import { createPasteInput } from './paste.js'
 import { attachFile, clipboardImage, localAttachmentPath, type Attachment } from './attachments.js'
 import { runAcp } from './acp.js'
+import { projectArguments } from './projects.js'
 
-const dotCommands = new Set(['.help', '.login', '.logout', '.use', '.profile', '.session', '.model', '.activity', '.file', '.download', '.attach', '.attachments', '.detach', '.paste', '.exit', '.bye', '.quit', '.version', '.history'])
+const dotCommands = new Set(['.help', '.login', '.logout', '.use', '.profile', '.session', '.model', '.activity', '.file', '.download', '.attach', '.attachments', '.detach', '.paste', '.exit', '.bye', '.quit', '.version', '.history', '.project', '.status'])
 const colorEnabled = Boolean(stdout.isTTY && process.env.TERM !== 'dumb' && !('NO_COLOR' in process.env))
 
 /** Normalize saved gateway URLs and reject credentials or URL components the client cannot scope. */
@@ -136,6 +137,7 @@ async function main(): Promise<void> {
     return gateway ? gatewaySessionKey(gateway) : undefined
   }
   let promptName = session.gatewayTitles?.[activeSessionKey() ?? ''] ?? session.name
+  let promptProject: string | undefined
   const terminalState: { current?: ReturnType<typeof createInterface> } = {}
   let titleUpdate = Promise.resolve()
   let showActivity = true
@@ -148,10 +150,15 @@ async function main(): Promise<void> {
     attachmentQueues.set(key, [...(attachmentQueues.get(key) ?? []), item])
   }
 
+  /** Format the current remote project and session using their configurable colors. */
+  function promptText(): string {
+    return `${promptProject ? `${colors.projectStatus(promptProject)}/` : ''}${colors.sessionTitle(promptName)}>`
+  }
+
   // Update both the visible prompt and the session Herdr would restore after a restart.
   function refreshPrompt(): void {
     promptName = session.gatewayTitles?.[activeSessionKey() ?? ''] ?? session.name
-    terminalState.current?.setPrompt(`${colors.sessionTitle(promptName)}>`)
+    terminalState.current?.setPrompt(promptText())
     const gateway = gateways.find(item => item.url === activeUrl)
     const entryPath = basename(__dirname) === 'dist' ? join(__dirname, 'index.js') : join(__dirname, '..', 'dist', 'index.js')
     statusReporter.setSession({ name: session.name, configPath: storage.dataDir, gateway: gateway?.name,
@@ -191,6 +198,7 @@ async function main(): Promise<void> {
     attachedSessionId = undefined
     attachedStoredId = undefined
     attachedRevision = undefined
+    promptProject = undefined
   }
 
   /** Reuse a live connection or authenticate a new one for the current gateway and profile. */
@@ -247,7 +255,7 @@ async function main(): Promise<void> {
     const saved = session.gatewaySessions?.[key]
     if (saved && attachedStoredId === saved && attachedSessionId) return attachedSessionId
     // A reconnect can return a new runtime ID even when the durable conversation stays the same.
-    const remote = await connected.session(saved, session.name)
+    const remote = await connected.session(saved, session.name, false, session.gatewayProjectCwds?.[key])
     attachedSessionId = remote.sessionId
     attachedStoredId = remote.storedId
     attachedRevision = remote.revision
@@ -298,6 +306,23 @@ async function main(): Promise<void> {
     } catch (error) {
       stdout.write(`Profile: ${colors.profileStatus(gateway.profile ?? 'unknown')}\nModel: ${colors.modelStatus('unavailable')}\n`)
       stdout.write(`Could not get gateway selection: ${error instanceof Error ? error.message : String(error)}\n`)
+    }
+  }
+
+  /** Show the selected conversation and its gateway-resolved project alongside its model. */
+  async function showStatus(): Promise<void> {
+    await showSelection()
+    stdout.write(`Session: ${colors.sessionTitle(promptName)}\n`)
+    // Use the current remote workspace instead of potentially stale local project hints.
+    if (client?.open && attachedSessionId) {
+      try {
+        const project = await client.sessionProject(attachedSessionId, attachedStoredId)
+        promptProject = project?.name.replace(/\p{Cc}/gu, ' ').trim() || undefined
+        refreshPrompt()
+        if (promptProject) stdout.write(`Project: ${colors.projectStatus(promptProject)}\n`)
+      } catch (error) {
+        stdout.write(`Project: unavailable (${error instanceof Error ? error.message : String(error)})\n`)
+      }
     }
   }
 
@@ -474,7 +499,7 @@ async function main(): Promise<void> {
     stdout.write(`${banner}\nVersion ${buildInfo.version} (c) ${buildInfo.year} Rob Garrett\nType .help for commands.\n\n`)
   }
   showHeader()
-  await showSelection()
+  await showStatus()
   // Enable bracketed paste only for interactive terminals; piped input remains ordinary line input.
   const pasteInput = stdin.isTTY ? createPasteInput() : undefined
   const inputStream = pasteInput?.stream ?? stdin
@@ -589,7 +614,7 @@ async function main(): Promise<void> {
         if (position.rows) moveCursor(stdout, 0, -position.rows)
         cursorTo(stdout, 0)
         clearScreenDown(stdout)
-        stdout.write(`${colors.sessionTitle(promptName)}>${colorCommand(terminal.line)}`)
+        stdout.write(`${promptText()}${colorCommand(terminal.line)}`)
         if (end.rows !== position.rows) moveCursor(stdout, 0, position.rows - end.rows)
         cursorTo(stdout, position.cols)
       })
@@ -630,7 +655,7 @@ async function main(): Promise<void> {
         case '':
           break
         case '.help':
-          stdout.write('.activity [on|off]      Toggle reasoning and tool activity\n.attach <local path>    Queue a file or image\n.attachments            List queued attachments\n.bye                    Exit\n.detach <number|all>    Remove queued attachments\n.download <path> [--to <local path>]  Download a remote file\n.exit                   Exit\n.file <path>            View a remote text file\n.help                   Show commands\n.history [text]         Show or search conversation history\n.login                  List saved gateways (* marks active)\n.login <url>            Add gateway using its host as the name\n.login <name> <url>     Add a named gateway\n.login <saved-name>     Reauthenticate a saved gateway\n.logout <name>          Forget one gateway\n.model                  List models (* marks active)\n.model <name>           Switch this session to a model\n.paste                  Queue a clipboard image\n.profile                List profiles (* marks active)\n.profile <name>         Select a profile\n.quit                   Exit\n.session                List saved sessions on this gateway and profile\n.session <name>         Switch to or create a session\n.use <name>             Select gateway for chat\n.version                Show the opening header\n/name [args]            Run a Hermes slash command\n'.split('\n').map(colorCommand).join('\n'))
+          stdout.write('.activity [on|off]      Toggle reasoning and tool activity\n.attach <local path>    Queue a file or image\n.attachments            List queued attachments\n.bye                    Exit\n.detach <number|all>    Remove queued attachments\n.download <path> [--to <local path>]  Download a remote file\n.exit                   Exit\n.file <path>            View a remote text file\n.help                   Show commands\n.history [text]         Show or search conversation history\n.login                  List saved gateways (* marks active)\n.login <url>            Add gateway using its host as the name\n.login <name> <url>     Add a named gateway\n.login <saved-name>     Reauthenticate a saved gateway\n.logout <name>          Forget one gateway\n.model                  List models (* marks active)\n.model <name>           Switch this session to a model\n.paste                  Queue a clipboard image\n.profile                List profiles (* marks active)\n.profile <name>         Select a profile\n.project                List remote projects\n.project create <name>  Create a project\n.project add-folder <project> <path>  Add a remote folder\n.project use <project>  Move this session to a project\n.quit                   Exit\n.session                List saved sessions on this gateway and profile\n.session <name>         Switch to or create a session\n.status                 Show current gateway, profile, model, session and project\n.use <name>             Select gateway for chat\n.version                Show the opening header\n/name [args]            Run a Hermes slash command\n'.split('\n').map(colorCommand).join('\n'))
           break
         case '.history': {
           const gateway = activeGateway()
@@ -644,6 +669,11 @@ async function main(): Promise<void> {
             if (content && (!filter || content.toLowerCase().includes(filter))) { stdout.write(`\n${String(row.role ?? 'message')}:\n${renderMarkdown(content)}\n`); displayed = true }
           }
           if (displayed) stdout.write('\n')
+          break
+        }
+        case '.status': {
+          if (args.length) throw new Error('Usage: .status')
+          await showStatus()
           break
         }
         case '.version':
@@ -835,7 +865,7 @@ async function main(): Promise<void> {
           } else {
             stdout.write(`Using new session ${session.name}. Send a message to create its conversation.\n`)
           }
-          await showSelection()
+          await showStatus()
           break
         }
         case '.logout': {
@@ -855,6 +885,61 @@ async function main(): Promise<void> {
           stdout.write(`Forgot ${gateway.name}.\n`)
           await showSelection()
           break
+        }
+        // Projects and their folders belong to the selected remote gateway profile.
+        case '.project': {
+          const values = projectArguments(input.slice(command.length).trim())
+          const action = values.shift() ?? 'list'
+          const gateway = activeGateway()
+          const connected = await connection()
+          if (action === 'list' && values.length === 0) {
+            const projects = await connected.projects()
+            if (!projects.length) stdout.write('No projects on this gateway and profile.\n')
+            else for (const project of projects) {
+              stdout.write(`${project.name} (${project.slug})${project.archived ? ' [archived]' : ''}\n`)
+              for (const folder of project.folders) stdout.write(`  ${folder.primary ? '* ' : '  '}${folder.path}\n`)
+            }
+            break
+          }
+          if (action === 'create' && values.length === 1 && values[0].trim()) {
+            const project = await connected.createProject(values[0])
+            stdout.write(`Created project ${project.name} (${project.slug}).\n`)
+            break
+          }
+          if ((action === 'add-folder' && values.length === 2) || (action === 'use' && values.length === 1)) {
+            const matches = (await connected.projects()).filter(project => [project.id, project.slug, project.name].some(value => value.toLowerCase() === values[0].toLowerCase()))
+            if (matches.length !== 1) throw new Error(matches.length ? 'Project name is ambiguous; use its slug or ID.' : `Unknown project: ${values[0]}`)
+            const project = matches[0]
+            if (project.archived) throw new Error('That project is archived.')
+            if (action === 'add-folder') {
+              if (!/^(?:\/|~(?:\/|$)|[A-Za-z]:[\\/]|\\\\)/.test(values[1])) throw new Error('Use an absolute remote folder path or a path beginning with ~/.')
+              const updated = await connected.addProjectFolder(project.id, values[1])
+              stdout.write(`Added remote folder to ${updated.name}.\n`)
+              break
+            }
+            if (!project.primaryPath) throw new Error('This project has no folder. Add one with .project add-folder first.')
+            const key = gatewaySessionKey(gateway)
+            const saved = session.gatewaySessions?.[key]
+            if (saved) {
+              const id = await remoteSession(gateway, connected)
+              const moved = await connected.moveProjectSession(id, saved, project.primaryPath)
+              attachedSessionId = moved.sessionId
+              attachedRevision = moved.revision
+            } else {
+              // The first session is created in the project directly, without creating and replacing another conversation.
+              const remote = await connected.session(undefined, session.name, false, project.primaryPath)
+              attachedSessionId = remote.sessionId; attachedStoredId = remote.storedId; attachedRevision = remote.revision
+              session.gatewaySessions = { ...session.gatewaySessions, [key]: remote.storedId }
+            }
+            // Remember the project folder if Hermes has not yet persisted a newly created conversation.
+            session.gatewayProjectCwds = { ...session.gatewayProjectCwds, [key]: project.primaryPath }
+            await storage.saveSession(session)
+            promptProject = project.name.replace(/\p{Cc}/gu, ' ').trim() || undefined
+            refreshPrompt()
+            stdout.write(`Session ${session.name} is using project ${project.name}: ${project.primaryPath}\n`)
+            break
+          }
+          throw new Error('Usage: .project [list] | .project create <name> | .project add-folder <project> <remote-path> | .project use <project>')
         }
         // The primary profile uses the legacy unqualified key; other profiles use distinct keys.
         case '.profile': {
@@ -877,14 +962,14 @@ async function main(): Promise<void> {
           const selectedProfile = chosen.name === primary.name ? undefined : chosen.name
           if (gateway.profile === selectedProfile) {
             stdout.write(`Already using profile ${chosen.name}.\n`)
-            await showSelection()
+            await showStatus()
             break
           }
           gateway.profile = selectedProfile
           await storage.saveGateways(gateways)
           await selectDefaultSession()
           stdout.write(`Using profile ${chosen.name}.\n`)
-          await showSelection()
+          await showStatus()
           break
         }
         // Model lookup and changes are scoped to the current gateway/profile and, when present, session.
@@ -920,7 +1005,7 @@ async function main(): Promise<void> {
           const result = await connected.setModel(id, selected.provider, selected.model, confirm)
           if (result.confirm_required) throw new Error(`${result.confirm_message ?? 'Gateway requires confirmation for this model.'}\nRun .model ${selected.provider}:${selected.model} --confirm to accept.`)
           stdout.write(`Model ${result.deferred ? 'queued' : 'set'}: ${selected.provider}:${selected.model}\n`)
-          await showSelection()
+          await showStatus()
           break
         }
         case '.exit':

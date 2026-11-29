@@ -1,6 +1,6 @@
 {
   "name": "@robgarrett/hermes-thin",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "private": false,
   "description": "A TypeScript terminal client for a remote Hermes gateway",
   "author": "Rob Garrett",

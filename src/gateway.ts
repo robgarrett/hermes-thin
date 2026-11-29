@@ -22,6 +22,7 @@ export type SlashResult = {
   message?: string
   notice?: string
 }
+export type GatewayProject = { id: string; name: string; slug: string; primaryPath?: string; archived: boolean; folders: Array<{ path: string; primary: boolean }> }
 export type GatewaySession = { sessionId: string; storedId: string; messageCount: number; resumed: boolean; replacedMissing: boolean; title?: string; revision?: number; inflight?: Record<string, unknown> }
 
 /** Narrow untrusted JSON values to plain object-like records before inspecting fields. */
@@ -228,7 +229,7 @@ export class GatewayClient {
   }
 
   /** Resume the saved durable ID when possible, otherwise recover or create a conversation. */
-  async session(savedId: string | undefined, title: string, strict = false): Promise<GatewaySession> {
+  async session(savedId: string | undefined, title: string, strict = false, cwd?: string): Promise<GatewaySession> {
     let missing = false
     if (savedId) {
       try {
@@ -276,7 +277,7 @@ export class GatewayClient {
       } catch { /* The old runtime ID cannot always be linked to a stored conversation. */ }
     }
     // Keep both IDs: future launches use the durable ID, while this connection uses the runtime ID.
-    const created = object(await this.request('session.create', { source: 'tui', title, ...this.profileParams() }))
+    const created = object(await this.request('session.create', { source: 'tui', title, ...(cwd ? { cwd, cwd_explicit: true } : {}), ...this.profileParams() }))
     if (typeof created?.session_id !== 'string') throw new Error('Gateway did not return a session ID.')
     if (typeof created.stored_session_id !== 'string' || !created.stored_session_id) {
       throw new Error('Gateway did not return a durable session ID.')
@@ -284,6 +285,80 @@ export class GatewayClient {
     return { sessionId: created.session_id, storedId: created.stored_session_id, messageCount: 0,
       resumed: false, replacedMissing: missing, title: snapshotTitle(created),
       revision: typeof created.revision === 'number' ? created.revision : undefined }
+  }
+
+  /** Parse a project returned by Hermes without treating remote paths as local paths. */
+  private project(value: unknown): GatewayProject {
+    const row = object(value)
+    if (!row || typeof row.id !== 'string' || typeof row.name !== 'string' || typeof row.slug !== 'string' || !Array.isArray(row.folders)) {
+      throw new Error('Gateway returned an invalid project.')
+    }
+    const folders = row.folders.map(object).filter((folder): folder is Record<string, unknown> => typeof folder?.path === 'string')
+      .map(folder => ({ path: folder.path as string, primary: folder.is_primary === true }))
+    return { id: row.id, name: row.name, slug: row.slug, archived: row.archived === true,
+      primaryPath: typeof row.primary_path === 'string' && row.primary_path ? row.primary_path : folders.find(folder => folder.primary)?.path ?? folders[0]?.path, folders }
+  }
+
+  /** Read the project registry belonging to this gateway profile. */
+  async projects(): Promise<GatewayProject[]> {
+    const result = object(await this.request('projects.list', this.profileParams()))
+    if (!Array.isArray(result?.projects)) throw new Error('Gateway returned an invalid project list.')
+    return result.projects.map(project => this.project(project))
+  }
+
+  /** Resolve the current remote workspace to its owning project, without guessing from local state. */
+  async sessionProject(sessionId: string, storedId?: string): Promise<{ name: string } | undefined> {
+    let info: Record<string, unknown> | undefined
+    try { info = object(await this.request('session.info', { session_id: sessionId, ...this.profileParams() })) }
+    catch (error) {
+      if (!storedId || !/unknown method|method not found|not available|not handled/i.test(error instanceof Error ? error.message : String(error))) throw error
+      // Some Hermes backends omit session.info but provide the same metadata when resuming.
+      const snapshot = object(await this.request('session.resume', { session_id: storedId, ...this.profileParams() }))
+      if (typeof snapshot?.session_id !== 'string' || snapshot.session_id !== sessionId) {
+        throw new Error('Gateway returned a different session while reading project status.', { cause: error })
+      }
+      info = snapshot
+    }
+    const nested = object(info?.info)
+    const direct = object(info?.project) ?? object(nested?.project)
+    if (typeof direct?.name === 'string' && direct.name) return { name: direct.name }
+    const cwd = typeof info?.cwd === 'string' ? info.cwd : typeof nested?.cwd === 'string' ? nested.cwd : undefined
+    if (!cwd) return undefined
+    const result = object(await this.request('projects.for_cwd', { cwd, ...this.profileParams() }))
+    if (!result) throw new Error('Gateway returned an invalid project lookup.')
+    return result.project == null ? undefined : this.project(result.project)
+  }
+
+  /** Create a Hermes project; the gateway owns and persists the resulting metadata. */
+  async createProject(name: string): Promise<GatewayProject> {
+    const result = object(await this.request('projects.create', { name, ...this.profileParams() }))
+    return this.project(result?.project)
+  }
+
+  /** Register a path on the remote machine, leaving the project's existing primary folder intact. */
+  async addProjectFolder(id: string, path: string): Promise<GatewayProject> {
+    const result = object(await this.request('projects.add_folder', { id, path, ...this.profileParams() }))
+    return this.project(result?.project)
+  }
+
+  /** Change an existing conversation's workspace with the gateway's revision and generation fences. */
+  async moveProjectSession(sessionId: string, storedId: string, cwd: string): Promise<{ sessionId: string; revision?: number }> {
+    // Fetch fresh mutation identity immediately before moving; never retry an ambiguous mutation.
+    const snapshot = object(await this.request('session.resume', { session_id: storedId, omit_messages: true, ...this.profileParams() }))
+    if (!snapshot || typeof snapshot.session_id !== 'string') throw new Error('Gateway returned an invalid session snapshot.')
+    sessionId = snapshot.session_id
+    if (typeof snapshot.revision === 'number' && typeof snapshot.execution_generation === 'number') {
+      const result = object(await this.request('session.mutate', { session_id: sessionId, request_id: randomUUID(),
+        expected_revision: snapshot.revision, expected_generation: snapshot.execution_generation, operation: 'workspace', payload: { cwd } }))
+      if (!result || result.operation !== 'workspace' || result.session_id !== sessionId || typeof result.revision !== 'number') {
+        throw new Error('Gateway did not confirm the workspace change. Check the remote session before retrying.')
+      }
+      return { sessionId, revision: result.revision }
+    }
+    // Legacy gateways expose a direct workspace move. Never fall back after a failed canonical mutation.
+    const moved = object(await this.request('session.workspace.move', { session_key: storedId, cwd, ...this.profileParams() }))
+    if (!moved || typeof moved.cwd !== 'string' || !moved.cwd) throw new Error('Gateway did not confirm the workspace change.')
+    return { sessionId }
   }
 
   /** Return gateway transcript rows without interpreting remote paths or tool calls as local actions. */
