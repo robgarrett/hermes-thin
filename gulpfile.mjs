@@ -31,5 +31,11 @@ function launch() {
   return run(process.execPath, ['dist/index.js', ...appArgs])
 }
 
+export function publish() {
+  const publishIndex = process.argv.indexOf('publish')
+  const publishArgs = process.argv.slice(publishIndex + 1).filter(arg => arg !== '--')
+  return run(npmCommand, ['publish', '--access', 'public', ...publishArgs])
+}
+
 export const build = series(clean, lint, compile, buildInfo)
 export const start = series(build, launch)

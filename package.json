@@ -1,16 +1,30 @@
 {
-  "name": "hermes-thin",
-  "version": "1.0.0",
-  "private": true,
+  "name": "@robgarrett/hermes-thin",
+  "version": "1.0.1",
+  "private": false,
   "description": "A TypeScript terminal client for a remote Hermes gateway",
+  "author": "Rob Garrett",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/robgarrett/hermes-thin.git"
+  },
+  "files": [
+    "dist"
+  ],
+  "engines": {
+    "node": ">=22.12"
+  },
   "bin": {
-    "hermes-thin": "./dist/index.js"
+    "hermes-thin": "dist/index.js"
   },
   "scripts": {
     "dev": "tsx src/index.ts",
     "clean": "gulp clean",
     "compile": "tsc",
     "build": "gulp build",
+    "prepack": "npm run build",
+    "release": "gulp publish",
     "test": "npm run build && node --test test/*.test.mjs",
     "lint": "eslint src",
     "start": "gulp start"
