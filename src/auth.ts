@@ -2,6 +2,7 @@ import { createHash, randomBytes } from 'node:crypto'
 import { createServer } from 'node:http'
 import { spawn } from 'node:child_process'
 
+/** Tokens are associated with the gateway that issued them; expiry is in Unix seconds. */
 export type NativeAuth = {
   gatewayUrl: string
   accessToken: string
@@ -14,12 +15,14 @@ function endpoint(baseUrl: string, path: string): string {
   return `${baseUrl}${path}`
 }
 
+/** Make a bounded gateway request and reject HTTP failures before parsing its JSON body. */
 async function responseJson(url: string, init?: RequestInit): Promise<unknown> {
   const response = await fetch(url, { ...init, signal: AbortSignal.timeout(15_000) })
   if (!response.ok) throw new Error(`Gateway request failed (HTTP ${response.status}): ${new URL(url).pathname}`)
   return response.json()
 }
 
+/** Validate the gateway token response before storing or using its fields. */
 function parseTokens(body: unknown, gatewayUrl: string): NativeAuth {
   if (typeof body !== 'object' || body === null || !('access_token' in body) ||
       typeof body.access_token !== 'string' || !body.access_token ||
@@ -37,6 +40,7 @@ function parseTokens(body: unknown, gatewayUrl: string): NativeAuth {
   }
 }
 
+/** Discover the gateway-supported sign-in flow instead of assuming an OAuth provider. */
 export async function detectSignIn(gatewayUrl: string, hasSessionToken: boolean): Promise<'browser' | 'token'> {
   const status = await responseJson(endpoint(gatewayUrl, '/api/status'))
   if (typeof status !== 'object' || status === null) throw new Error('Gateway returned an invalid status response.')
@@ -50,6 +54,7 @@ export async function detectSignIn(gatewayUrl: string, hasSessionToken: boolean)
   throw new Error('This gateway does not offer a supported sign-in flow. Native browser sign-in requires native_pkce; session-token login requires a configured token provider.')
 }
 
+/** Start the platform browser opener without tying its lifetime to the CLI. */
 async function openBrowser(url: string): Promise<void> {
   const command = process.platform === 'darwin' ? 'open' : process.platform === 'win32' ? 'cmd' : 'xdg-open'
   const args = process.platform === 'win32' ? ['/c', 'start', '', url] : [url]
@@ -60,6 +65,7 @@ async function openBrowser(url: string): Promise<void> {
   })
 }
 
+/** Listen only on loopback for the browser redirect and verify the one-time state value. */
 async function callbackListener(expectedState: string): Promise<{
   redirectUri: string
   code: Promise<string>
@@ -78,6 +84,7 @@ async function callbackListener(expectedState: string): Promise<{
     const error = url.searchParams.get('error')
     const state = url.searchParams.get('state')
     const authCode = url.searchParams.get('code')
+    // The callback must match this login attempt; an unrelated or incomplete redirect is rejected.
     if (error || state !== expectedState || !authCode) {
       response.writeHead(400, { 'Content-Type': 'text/plain' }).end('Sign-in failed. Return to Hermes Thin.')
       rejectCode(new Error(error ? `Gateway sign-in failed: ${error}` : 'Invalid sign-in callback.'))
@@ -100,7 +107,9 @@ async function callbackListener(expectedState: string): Promise<{
   return { redirectUri: `http://127.0.0.1:${address.port}/callback`, code, close: () => server.close() }
 }
 
+/** Perform the native PKCE authorization flow and exchange its one-time code for tokens. */
 export async function browserLogin(gatewayUrl: string): Promise<NativeAuth> {
+  // Keep the verifier in this process; only its SHA-256 challenge goes to the browser.
   const verifier = randomBytes(32).toString('base64url')
   const challenge = createHash('sha256').update(verifier, 'ascii').digest('base64url')
   const state = randomBytes(24).toString('base64url')
@@ -118,6 +127,7 @@ export async function browserLogin(gatewayUrl: string): Promise<NativeAuth> {
     } catch {
       process.stdout.write(`Open this URL in a browser on this machine:\n${authorizeUrl.href}\n`)
     }
+    // The listener is always closed, including when the browser is never completed.
     let timeout: ReturnType<typeof setTimeout> | undefined
     const authCode = await Promise.race([
       callback.code,
@@ -133,6 +143,7 @@ export async function browserLogin(gatewayUrl: string): Promise<NativeAuth> {
   }
 }
 
+/** Exchange a refresh token for a fresh gateway token set. */
 export async function refreshNativeAuth(auth: NativeAuth): Promise<NativeAuth> {
   return parseTokens(await responseJson(endpoint(auth.gatewayUrl, '/auth/native/refresh'), {
     method: 'POST',
@@ -141,6 +152,7 @@ export async function refreshNativeAuth(auth: NativeAuth): Promise<NativeAuth> {
   }), auth.gatewayUrl)
 }
 
+/** Check that a saved or newly issued access token is accepted by its gateway. */
 export async function verifyNativeAuth(auth: NativeAuth): Promise<void> {
   await responseJson(endpoint(auth.gatewayUrl, '/api/auth/me'), {
     headers: { Authorization: `Bearer ${auth.accessToken}` }

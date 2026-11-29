@@ -4,10 +4,13 @@ import { homedir } from 'node:os'
 import { isAbsolute, join, resolve } from 'node:path'
 import type { NativeAuth } from './auth.js'
 
+/** A gateway identity and its last selected profile; authentication is stored separately. */
 export type SavedGateway = { name: string; url: string; provider: string; mode: 'browser' | 'token'; profile?: string }
+/** Scope session IDs to a gateway and profile while preserving keys used by older installations. */
 export function gatewaySessionKey(gateway: SavedGateway): string {
   return gateway.profile ? `${gateway.url}#profile=${encodeURIComponent(gateway.profile)}` : gateway.url
 }
+/** Local name-to-gateway mapping; remote stored IDs identify the actual conversations. */
 export type SessionRecord = {
   version: 1
   name: string
@@ -17,6 +20,7 @@ export type SessionRecord = {
   gatewayTitles?: Record<string, string>
 }
 
+/** Expand the default, home-relative, or working-directory-relative data directory. */
 export function resolveConfigPath(input?: string): string {
   if (!input) return join(homedir(), '.hermes-thin')
   const expanded = input === '~' ? homedir() : input.startsWith('~/') ? join(homedir(), input.slice(2)) : input
@@ -27,6 +31,7 @@ function isMissing(error: unknown): boolean {
   return typeof error === 'object' && error !== null && 'code' in error && error.code === 'ENOENT'
 }
 
+/** Hash the user-visible name so arbitrary session titles cannot become filesystem paths. */
 function sessionFilename(name: string): string {
   if (!name.trim() || name.length > 128 || Array.from(name).some(char => char.charCodeAt(0) < 32)) {
     throw new Error('Session name must be 1–128 printable characters.')
@@ -34,6 +39,7 @@ function sessionFilename(name: string): string {
   return `${createHash('sha256').update(name).digest('hex')}.json`
 }
 
+/** Create the storage facade for gateways, credentials, and named session records. */
 export function createStorage(dataDir: string) {
   const sessionsDir = join(dataDir, 'sessions')
   const statePath = join(dataDir, 'state.json')
@@ -42,10 +48,12 @@ export function createStorage(dataDir: string) {
   return {
     dataDir,
     sessionsDir,
+    /** Ensure the private data and session directories exist before any reads or writes. */
     async initialize(): Promise<void> {
       await mkdir(dataDir, { recursive: true, mode: 0o700 })
       await mkdir(sessionsDir, { recursive: true, mode: 0o700 })
     },
+    /** Read the registry and accept the earlier single-gateway format for migration. */
     async loadGateways(): Promise<SavedGateway[]> {
       let content: string
       try {
@@ -59,6 +67,7 @@ export function createStorage(dataDir: string) {
       if (typeof state !== 'object' || state === null || !('version' in state)) {
         throw new Error(`Unsupported state file: ${statePath}`)
       }
+      // Convert the old shape in memory; the next save writes the current registry format.
       if (state.version === 1) {
         if (!('gateway' in state) || state.gateway === null) return []
         const gateway = state.gateway
@@ -82,6 +91,7 @@ export function createStorage(dataDir: string) {
       }
       return state.gateways as SavedGateway[]
     },
+    /** Atomically replace the gateway registry using an owner-only temporary file. */
     async saveGateways(gateways: SavedGateway[]): Promise<void> {
       const temporaryPath = join(dataDir, `.state-${process.pid}-${randomUUID()}.tmp`)
       try {
@@ -92,6 +102,7 @@ export function createStorage(dataDir: string) {
         throw error
       }
     },
+    /** Load and validate per-gateway browser tokens, including the legacy single-token shape. */
     async loadAuths(): Promise<Record<string, NativeAuth>> {
       let content: string
       try {
@@ -120,6 +131,7 @@ export function createStorage(dataDir: string) {
       }
       return tokens as Record<string, NativeAuth>
     },
+    /** Atomically replace the credential file without exposing a partially written token set. */
     async saveAuths(tokens: Record<string, NativeAuth>): Promise<void> {
       const temporaryPath = join(dataDir, `.auth-${process.pid}-${randomUUID()}.tmp`)
       try {
@@ -130,6 +142,7 @@ export function createStorage(dataDir: string) {
         throw error
       }
     },
+    /** Open a named record or create an empty one without overwriting an existing file. */
     async openSession(name: string): Promise<SessionRecord> {
       const filename = sessionFilename(name)
       const path = join(sessionsDir, filename)
@@ -156,6 +169,7 @@ export function createStorage(dataDir: string) {
       await writeFile(path, `${JSON.stringify(record, null, 2)}\n`, { flag: 'wx', mode: 0o600 })
       return record
     },
+    /** Find records with a saved conversation for the requested gateway/profile key. */
     async listSessions(gatewayUrl: string): Promise<SessionRecord[]> {
       const records: SessionRecord[] = []
       for (const filename of await readdir(sessionsDir)) {
@@ -170,6 +184,7 @@ export function createStorage(dataDir: string) {
       }
       return records.sort((left, right) => left.name.localeCompare(right.name))
     },
+    /** Persist one local session record by writing and then renaming a temporary file. */
     async saveSession(record: SessionRecord): Promise<void> {
       const filename = sessionFilename(record.name)
       const path = join(sessionsDir, filename)
@@ -182,6 +197,7 @@ export function createStorage(dataDir: string) {
         throw error
       }
     },
+    /** Reject renames that would replace another conversation on the same gateway/profile. */
     async assertSessionNameAvailable(name: string, currentName: string, gatewayUrl: string): Promise<void> {
       if (name === currentName) return
       let content: string
@@ -203,6 +219,7 @@ export function createStorage(dataDir: string) {
         throw new Error(`Local session "${name}" already has a conversation on this gateway. Choose another title.`)
       }
     },
+    /** Move one conversation to a new local name while preserving mappings for other gateways. */
     async moveGatewaySession(record: SessionRecord, newName: string, gatewayUrl: string, title: string): Promise<SessionRecord> {
       const storedId = record.gatewaySessions?.[gatewayUrl]
       if (!storedId) throw new Error('No saved gateway session to rename.')
@@ -219,6 +236,7 @@ export function createStorage(dataDir: string) {
         gatewaySessions: { ...target.gatewaySessions, [gatewayUrl]: storedId },
         gatewayTitles: { ...target.gatewayTitles, [gatewayUrl]: title }
       }
+      // Only the renamed gateway/profile moves; other conversations remain under the old name.
       const remainingSessions = { ...record.gatewaySessions }
       const remainingTitles = { ...record.gatewayTitles }
       delete remainingSessions[gatewayUrl]

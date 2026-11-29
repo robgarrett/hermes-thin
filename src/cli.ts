@@ -2,6 +2,7 @@ import { resolveConfigPath } from './storage.js'
 
 export type CliOptions = { configPath: string; sessionName: string; help: boolean; gateway?: string; profile?: string; legacyRestore?: boolean }
 
+/** Parse startup options, including legacy names used by previously saved Herdr resume commands. */
 export function parseArgs(args: string[]): CliOptions {
   let configPath: string | undefined
   let sessionName: string | undefined
@@ -16,6 +17,7 @@ export function parseArgs(args: string[]): CliOptions {
       help = true
       continue
     }
+    // Accept both --flag=value and --flag value; an empty profile selects the primary profile.
     const equalsAt = arg.indexOf('=')
     const flag = equalsAt < 0 ? arg : arg.slice(0, equalsAt)
     const inlineValue = equalsAt < 0 ? undefined : arg.slice(equalsAt + 1)
@@ -39,5 +41,6 @@ export function parseArgs(args: string[]): CliOptions {
     }
   }
 
+  // Resolve paths once so persistence and Herdr restore agree on the same data directory.
   return { configPath: resolveConfigPath(configPath), sessionName: sessionName ?? 'Hermes Thin', help, gateway, profile, legacyRestore }
 }

@@ -6,6 +6,7 @@ type State = 'idle' | 'working' | 'done' | 'blocked' | 'error'
 type StatusEnv = { HERDR_ENV?: string; HERDR_PANE_ID?: string; HERDR_SOCKET_PATH?: string; HERDR_BIN_PATH?: string }
 type Session = { name: string; configPath: string; gateway?: string; profile?: string; entryPath: string }
 
+/** Report terminal activity through OSC 7501 and, when available, the Herdr pane socket. */
 export function createStatusReporter(output: Writable & { isTTY?: boolean }, env: StatusEnv = process.env) {
   const enabled = env.HERDR_ENV === '1' && Boolean(env.HERDR_PANE_ID && env.HERDR_SOCKET_PATH && env.HERDR_BIN_PATH)
   const pane = env.HERDR_PANE_ID
@@ -18,7 +19,9 @@ export function createStatusReporter(output: Writable & { isTTY?: boolean }, env
   let closed = false
   let started = false
   const base = { pane_id: pane, source: 'custom:hermes-thin', agent: 'hermes-thin' }
+  // A timestamp-based sequence reduces stale updates across process restarts.
   function nextSeq(): number { seq = Math.max(seq + 1, Date.now() * 1000); return seq }
+  // Socket reporting is best effort and bounded so a missing Herdr server cannot stall chat.
   function send(method: string, params: Record<string, unknown>): Promise<void> {
     if (!enabled || !env.HERDR_SOCKET_PATH) return Promise.resolve()
     return new Promise(resolve => {
@@ -31,12 +34,14 @@ export function createStatusReporter(output: Writable & { isTTY?: boolean }, env
       socket.once('connect', () => socket.write(`${JSON.stringify({ id: `hermes-thin-${++id}`, method, params })}\n`))
     })
   }
+  // Build a stable session identity and a resume command scoped to the selected gateway/profile.
   function reportParams(): Record<string, unknown> {
     const params: Record<string, unknown> = { ...base, seq: nextSeq(), state: current === 'done' || current === 'error' ? 'idle' : current }
     if (current === 'blocked') params.message = 'Waiting for browser sign-in'
     if (session) {
       const argv = ['node', session.entryPath, '--session', session.name, '--configPath', session.configPath]
       if (session.gateway) argv.push('--gateway', session.gateway, `--profile=${session.profile ?? ''}`)
+      // Herdr rejects unsafe or oversized resume arguments; still report state when resume is invalid.
       const valid = Boolean(session.entryPath) && argv.length <= 64 && Buffer.byteLength(argv.join(' ')) <= 8192 && argv.every(arg => !/['\p{Cc}]/u.test(arg))
       if (valid) {
         params.resume_argv = argv
@@ -45,6 +50,7 @@ export function createStatusReporter(output: Writable & { isTTY?: boolean }, env
     }
     return params
   }
+  // Keep only the latest pending state while a socket request is in flight.
   function schedule(): void {
     if (!enabled || closed) return
     pending = reportParams()
@@ -70,6 +76,7 @@ export function createStatusReporter(output: Writable & { isTTY?: boolean }, env
       }
       schedule()
     },
+    /** Clear terminal status and release Herdr ownership after any in-flight report. */
     async close(): Promise<void> {
       if (closed) return worker
       closed = true

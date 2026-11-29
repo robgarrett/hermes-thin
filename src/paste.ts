@@ -5,6 +5,7 @@ import { StringDecoder } from 'node:string_decoder'
 const start = '\x1b[200~'
 const end = '\x1b[201~'
 
+/** Translate bracketed terminal paste into editable placeholders that expand on submission. */
 export function createPasteInput(): { stream: Transform; expand: (text: string) => string } {
   const decoder = new StringDecoder('utf8')
   const pastes = new Map<string, string>()
@@ -15,6 +16,7 @@ export function createPasteInput(): { stream: Transform; expand: (text: string) 
   const nonce = randomBytes(3).toString('hex')
   const stream = new Transform({
     transform(chunk: Buffer, _encoding, callback) {
+      // UTF-8 characters and escape sequences may be split across arbitrary stream chunks.
       buffer += decoder.write(chunk)
       for (;;) {
         const delimiter = pasting ? end : start
@@ -25,6 +27,7 @@ export function createPasteInput(): { stream: Transform; expand: (text: string) 
           if (pasting) {
             pasted += before
             const value = pasted.replace(/\r\n?/g, '\n').replace(/\p{Cc}/gu, char => char === '\n' || char === '\t' ? char : '')
+            // A placeholder prevents readline from submitting every pasted line separately.
             if (value.includes('\n')) {
               const marker = `[[paste ${++number}:${nonce}, ${value.split('\n').length} lines]]`
               pastes.set(marker, value)
@@ -35,6 +38,7 @@ export function createPasteInput(): { stream: Transform; expand: (text: string) 
           pasting = !pasting
           continue
         }
+        // Keep a possible delimiter prefix until the next chunk instead of passing it to readline.
         let retained = 0
         for (let length = 1; length < delimiter.length && length <= buffer.length; length++) {
           if (buffer.endsWith(delimiter.slice(0, length))) retained = length
@@ -53,6 +57,7 @@ export function createPasteInput(): { stream: Transform; expand: (text: string) 
       callback()
     }
   })
+  // Ctrl+V outside a bracketed paste requests an image from the local clipboard.
   function pushInput(target: Transform, input: string): void {
     const parts = input.split('\x16')
     for (let index = 0; index < parts.length; index++) {
@@ -60,6 +65,7 @@ export function createPasteInput(): { stream: Transform; expand: (text: string) 
       if (index < parts.length - 1) target.emit('clipboard-image')
     }
   }
+  // Expand only intact markers; editing or deleting one prevents replacement.
   return { stream, expand: text => {
     for (const [marker, value] of pastes) text = text.replaceAll(marker, () => value)
     return text

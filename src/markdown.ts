@@ -3,9 +3,11 @@ import { markedTerminal } from 'marked-terminal'
 import type { Colors } from './colors.js'
 import { webUrl } from './open.js'
 
+/** Build a terminal renderer with the configured colors and a plain-text fallback. */
 export function createMarkdownRenderer(colors: Colors, enabled: boolean): (text: string) => string {
   const plain = (text: string): string => text
   const style = (open: number, close: number) => (text: string): string => enabled ? `\x1b[${open}m${text}\x1b[${close}m` : text
+  // Override the renderer defaults so output follows this application's color settings.
   const parser = new Marked(markedTerminal({
     firstHeading: colors.heading1, heading: colors.heading, code: colors.markdownCode,
     codespan: colors.markdownCode, link: colors.markdownLink, href: colors.markdownLink,
@@ -13,6 +15,7 @@ export function createMarkdownRenderer(colors: Colors, enabled: boolean): (text:
     html: plain, hr: plain, listitem: plain, table: plain, paragraph: plain, text: plain,
     hyperlinks: false, emoji: false, showSectionPrefix: false, tableOptions: { style: { head: [], border: [] } }
   }, { sheet: {} }))
+  // Code uses a single configured color; links become terminal hyperlinks only for safe web URLs.
   parser.use({ renderer: {
     code(token) { return `${colors.markdownCode(token.text)}\n\n` },
     link(token) {

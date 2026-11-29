@@ -6,6 +6,7 @@ import { basename, dirname, join, resolve } from 'node:path'
 import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 
+/** Accept only HTTP(S) links without embedded credentials or terminal control characters. */
 export function webUrl(input: string): string {
   if (/[\p{Cc}\s]/u.test(input)) throw new Error('Enter a valid HTTP or HTTPS URL.')
   let url: URL
@@ -14,6 +15,7 @@ export function webUrl(input: string): string {
   return url.href
 }
 
+/** Read a gateway-side text preview in the selected profile and optional session. */
 export async function readRemoteText(baseUrl: string, path: string, headers: Record<string, string>, profile?: string, sessionId?: string): Promise<{ text: string; truncated: boolean }> {
   const url = new URL(`${baseUrl}/api/fs/read-text`)
   url.searchParams.set('path', path)
@@ -21,6 +23,7 @@ export async function readRemoteText(baseUrl: string, path: string, headers: Rec
   if (sessionId) url.searchParams.set('session_id', sessionId)
   const response = await fetch(url, { headers, redirect: 'error', signal: AbortSignal.timeout(15_000) })
   if (!response.ok) throw new Error(`Could not read remote file (HTTP ${response.status}).`)
+  // Bound the JSON response while reading it instead of trusting a remote content length.
   const reader = response.body?.getReader()
   if (!reader) throw new Error('Gateway returned an empty file response.')
   const chunks: Uint8Array[] = []
@@ -39,6 +42,7 @@ export async function readRemoteText(baseUrl: string, path: string, headers: Rec
     truncated: 'truncated' in data && data.truncated === true }
 }
 
+/** Save a remote file locally without replacing an existing file, including binary images. */
 export async function downloadRemoteFile(baseUrl: string, remotePath: string, destination: string | undefined,
   headers: Record<string, string>, profile?: string, sessionId?: string): Promise<string> {
   const path = remotePath.replace(/^MEDIA:/i, '').trim()
@@ -52,6 +56,7 @@ export async function downloadRemoteFile(baseUrl: string, remotePath: string, de
   let response = await fetch(url, { headers, redirect: 'error', signal: AbortSignal.timeout(300_000) })
   let dataUrl = false
   const attempted = [`/api/fs/download: ${response.status}`]
+  // Older gateways expose different routes. Try their image/file endpoints only after a 404.
   if (response.status === 404) {
     const fallbacks = [...(/\.(png|jpe?g|gif|webp|bmp)$/i.test(path) ? ['/api/media'] : []), '/api/files/download', '/api/files/read']
     for (const route of fallbacks) {
@@ -71,6 +76,7 @@ export async function downloadRemoteFile(baseUrl: string, remotePath: string, de
   if (!response.body) throw new Error('Gateway returned an empty download response.')
   const temp = join(dirname(target), `.hermes-download-${randomUUID()}.tmp`)
   try {
+    // Some compatibility endpoints return base64 JSON; the primary route streams file bytes.
     if (dataUrl) {
       const reader = response.body.getReader()
       const chunks: Uint8Array[] = []
@@ -91,6 +97,7 @@ export async function downloadRemoteFile(baseUrl: string, remotePath: string, de
     } else {
       await pipeline(Readable.fromWeb(response.body as import('node:stream/web').ReadableStream), createWriteStream(temp, { flags: 'wx', mode: 0o600 }))
     }
+    // Linking the completed temporary file fails if the destination already exists.
     await link(temp, target)
   } catch (error) {
     if (error && typeof error === 'object' && 'code' in error && error.code === 'EEXIST') throw new Error(`Local file already exists: ${target}`, { cause: error })

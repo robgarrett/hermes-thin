@@ -19,6 +19,7 @@ import { attachFile, clipboardImage, localAttachmentPath, type Attachment } from
 const dotCommands = new Set(['.help', '.login', '.logout', '.use', '.profile', '.session', '.model', '.activity', '.file', '.download', '.attach', '.attachments', '.detach', '.paste', '.exit', '.bye', '.quit', '.version'])
 const colorEnabled = Boolean(stdout.isTTY && process.env.TERM !== 'dumb' && !('NO_COLOR' in process.env))
 
+/** Normalize saved gateway URLs and reject credentials or URL components the client cannot scope. */
 function gatewayUrl(raw: string): string {
   const url = new URL(raw)
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
@@ -27,6 +28,7 @@ function gatewayUrl(raw: string): string {
   return url.href.replace(/\/+$/, '')
 }
 
+/** Confirm a session token against the gateway and report the identity provider when available. */
 async function verifyToken(baseUrl: string, token: string): Promise<string> {
   const response = await fetch(`${baseUrl}/api/auth/me`, {
     headers: { 'X-Hermes-Session-Token': token },
@@ -38,6 +40,7 @@ async function verifyToken(baseUrl: string, token: string): Promise<string> {
     typeof identity.provider === 'string' ? identity.provider : 'unknown'
 }
 
+/** Resolve the supported .login forms to a unique local gateway name and normalized URL. */
 function loginTarget(args: string[], gateways: SavedGateway[]): { name: string; url: string } {
   if (args.length === 1 && /^https?:\/\//i.test(args[0])) {
     const url = gatewayUrl(args[0])
@@ -51,11 +54,13 @@ function loginTarget(args: string[], gateways: SavedGateway[]): { name: string; 
   throw new Error('Usage: .login <url> | .login <name> <url> | .login <saved-name>')
 }
 
+/** Prefer a gateway-specific environment token and fall back to the shared token. */
 function tokenFor(name: string): string | undefined {
   const key = `HERMES_SESSION_TOKEN_${name.toUpperCase().replace(/[^A-Z0-9]/g, '_')}`
   return process.env[key] ?? process.env.HERMES_SESSION_TOKEN
 }
 
+/** Initialize local state, attach to the selected gateway, and run the interactive command loop. */
 async function main(): Promise<void> {
   const options = parseArgs(process.argv.slice(2))
   if (options.help) {
@@ -74,6 +79,7 @@ async function main(): Promise<void> {
   let session = await storage.openSession(options.sessionName)
   let gateways = await storage.loadGateways()
   const auths = await storage.loadAuths()
+  // Startup overrides select the requested gateway/profile before session lookup and resume.
   if (options.gateway || options.profile !== undefined) {
     const gateway = options.gateway
       ? gateways.find(item => item.name.toLowerCase() === options.gateway!.toLowerCase())
@@ -103,6 +109,7 @@ async function main(): Promise<void> {
     session.activeGateway = gateway.url
     await storage.saveSession(session)
   }
+  // Migrate older title mappings to their renamed local session records when possible.
   for (const [url, title] of Object.entries(session.gatewayTitles ?? {})) {
     if (!title || title === session.name || !session.gatewaySessions?.[url]) continue
     try {
@@ -114,11 +121,13 @@ async function main(): Promise<void> {
   }
   let activeUrl = session.activeGateway && gateways.some(gateway => gateway.url === session.activeGateway)
     ? session.activeGateway : gateways.length === 1 ? gateways[0].url : undefined
+  // Runtime IDs and revisions are valid only for the currently attached WebSocket session.
   let client: GatewayClient | undefined
   let clientUrl: string | undefined
   let attachedSessionId: string | undefined
   let attachedStoredId: string | undefined
   let attachedRevision: number | undefined
+  // Gateway/profile keys isolate conversations that share the same local session name.
   function activeSessionKey(): string | undefined {
     const gateway = gateways.find(item => item.url === activeUrl)
     return gateway ? gatewaySessionKey(gateway) : undefined
@@ -128,11 +137,13 @@ async function main(): Promise<void> {
   let titleUpdate = Promise.resolve()
   let showActivity = true
   const attachmentQueues = new Map<string, Attachment[]>()
+  // Pending attachments belong to a specific local session and gateway/profile combination.
   function queueKey(): string { return JSON.stringify([activeSessionKey(), session.name]) }
   function queueAttachment(item: Attachment, key = queueKey()): void {
     attachmentQueues.set(key, [...(attachmentQueues.get(key) ?? []), item])
   }
 
+  // Update both the visible prompt and the session Herdr would restore after a restart.
   function refreshPrompt(): void {
     promptName = session.gatewayTitles?.[activeSessionKey() ?? ''] ?? session.name
     terminalState.current?.setPrompt(`${colors.sessionTitle(promptName)}>`)
@@ -142,9 +153,11 @@ async function main(): Promise<void> {
       profile: gateway?.profile, entryPath: existsSync(entryPath) ? entryPath : '' })
   }
 
+  /** Serialize remote title changes and move only the matching gateway/profile session mapping. */
   function rememberTitle(sessionKey: string, rawTitle: string): Promise<void> {
     const title = rawTitle.replace(/\p{Cc}/gu, ' ').trim()
     if (!title) return Promise.resolve()
+    // Event callbacks can overlap; chain their writes so an older title cannot race a newer one.
     titleUpdate = titleUpdate.catch(() => undefined).then(async () => {
       if (session.gatewayTitles?.[sessionKey] === title && (sessionKey !== activeSessionKey() || session.name === title)) return
       const updated = { ...session, gatewayTitles: { ...session.gatewayTitles, [sessionKey]: title } }
@@ -158,12 +171,14 @@ async function main(): Promise<void> {
     return titleUpdate
   }
 
+  // Commands that need a gateway share this check and provide a useful selection hint.
   function activeGateway(): SavedGateway {
     const gateway = gateways.find(item => item.url === activeUrl)
     if (!gateway) throw new Error(gateways.length ? 'Choose a gateway with .use <name>.' : 'Sign in with .login <url> first.')
     return gateway
   }
 
+  // Discard connection-scoped IDs together with the socket so they cannot leak into another profile.
   function closeConnection(): void {
     client?.close()
     client = undefined
@@ -173,6 +188,7 @@ async function main(): Promise<void> {
     attachedRevision = undefined
   }
 
+  /** Reuse a live connection or authenticate a new one for the current gateway and profile. */
   async function connection(): Promise<GatewayClient> {
     const gateway = activeGateway()
     if (clientUrl === gatewaySessionKey(gateway) && client?.open) return client
@@ -184,6 +200,7 @@ async function main(): Promise<void> {
       await storage.saveAuths(auths)
     }
     const next = await GatewayClient.connect(gateway, auth, tokenFor(gateway.name))
+    // Ignore events from old sockets or other sessions when tracking remote title changes.
     next.onEvent(event => {
       if (client !== next) return
       if (event.type !== 'session.title' && event.type !== 'session.info') return
@@ -199,6 +216,7 @@ async function main(): Promise<void> {
     return next
   }
 
+  // HTTP file operations use the same gateway credential as chat, refreshing browser tokens as needed.
   async function fileHeaders(gateway: SavedGateway): Promise<Record<string, string>> {
     if (gateway.mode === 'token') {
       const token = tokenFor(gateway.name)
@@ -215,10 +233,12 @@ async function main(): Promise<void> {
     return { Authorization: `Bearer ${auth.accessToken}` }
   }
 
+  /** Attach the current local name to a gateway runtime and persist any new durable ID. */
   async function remoteSession(gateway: SavedGateway, connected: GatewayClient): Promise<string> {
     const key = gatewaySessionKey(gateway)
     const saved = session.gatewaySessions?.[key]
     if (saved && attachedStoredId === saved && attachedSessionId) return attachedSessionId
+    // A reconnect can return a new runtime ID even when the durable conversation stays the same.
     const remote = await connected.session(saved, session.name)
     attachedSessionId = remote.sessionId
     attachedStoredId = remote.storedId
@@ -242,6 +262,7 @@ async function main(): Promise<void> {
     return remote.sessionId
   }
 
+  /** Display the active gateway, profile, and model without preventing startup if lookup fails. */
   async function showSelection(): Promise<void> {
     const gateway = gateways.find(item => item.url === activeUrl)
     if (!gateway) {
@@ -262,6 +283,7 @@ async function main(): Promise<void> {
     }
   }
 
+  // Switching gateways or profiles selects the shared default name in that new scope.
   async function selectDefaultSession(): Promise<void> {
     await titleUpdate.catch(() => undefined)
     closeConnection()
@@ -271,6 +293,7 @@ async function main(): Promise<void> {
     refreshPrompt()
   }
 
+  // Resolve a model by name or provider-qualified name and reject ambiguous selections.
   function chooseModel(options: ModelOptions, args: string[]): { provider: string; model: string } {
     const requested = args.join(' ')
     const choices = options.providers.flatMap(provider => (provider.models ?? []).map(model => ({ provider: provider.slug, model })))
@@ -282,11 +305,13 @@ async function main(): Promise<void> {
     throw new Error(`Unknown model: ${requested}. Use .model <provider>:<model> with an available model.`)
   }
 
+  /** Stage queued attachments, submit a prompt, and render activity and the completed response. */
   async function sendChat(connected: GatewayClient, id: string, text: string, key = queueKey()): Promise<void> {
     const queued = attachmentQueues.get(key) ?? []
     const staged = await connected.stageAttachments(id, queued)
     const submitText = [text, ...staged.refs].filter(Boolean).join('\n')
     let cleared = false
+    // Retain attachments on upload/admission failure; remove them once the gateway accepts the turn.
     function clearSubmitted(): void {
       if (cleared) return
       cleared = true
@@ -304,6 +329,7 @@ async function main(): Promise<void> {
       openLine = false
       streamKind = ''
     }
+    // Stream reasoning separately from the buffered answer and avoid duplicating completed reasoning.
     function activity(event: GatewayEvent): void {
       if (!showActivity) return
       const payload = event.payload ?? {}
@@ -334,6 +360,7 @@ async function main(): Promise<void> {
       stdout.write(`${colors.activity(`[${event.type}]${details ? ` ${details}` : ''}`)}\n`)
     }
     try {
+      // Buffer response deltas until completion so multi-line Markdown can be rendered consistently.
       const response = await connected.submit(id, submitText, delta => {
         answer += delta
         streamed = true
@@ -350,8 +377,10 @@ async function main(): Promise<void> {
     }
   }
 
+  /** Execute gateway slash commands, expanding aliases and handling send/skill directives. */
   async function runSlash(connected: GatewayClient, id: string, input: string): Promise<void> {
     let command = input
+    // Guard both explicit alias cycles and long alias chains from blocking the input loop.
     const seen = new Set<string>()
     for (let depth = 0; depth < 8; depth++) {
       if (seen.has(command)) throw new Error(`Slash command alias loop: ${command}`)
@@ -386,6 +415,7 @@ async function main(): Promise<void> {
     throw new Error('Too many slash command aliases.')
   }
 
+  // Production builds record their version/year; development runs fall back to package metadata.
   let buildInfo: { version: string; year: number }
   try {
     buildInfo = JSON.parse(await readFile(join(__dirname, 'build-info.json'), 'utf8')) as typeof buildInfo
@@ -400,6 +430,7 @@ async function main(): Promise<void> {
   }
   showHeader()
   await showSelection()
+  // Enable bracketed paste only for interactive terminals; piped input remains ordinary line input.
   const pasteInput = stdin.isTTY ? createPasteInput() : undefined
   const inputStream = pasteInput?.stream ?? stdin
   if (pasteInput) {
@@ -414,6 +445,7 @@ async function main(): Promise<void> {
     completer: (line: string): [string[], string] => /^\.[^\s]*$/.test(line)
       ? [[...dotCommands].filter(command => command.startsWith(line)).sort(), line] : [[], line]
   })
+  // Clipboard reads are asynchronous, so remember the destination scope before reading.
   inputStream.on('clipboard-image', () => {
     try { activeGateway() } catch (error) {
       stdout.write(`\n${error instanceof Error ? error.message : String(error)}\n`)
@@ -437,6 +469,7 @@ async function main(): Promise<void> {
   terminalState.current = terminal
   refreshPrompt()
   statusReporter.report('idle', promptName)
+  // Repaint the editable line after keystrokes so recognized dot commands can be highlighted.
   if (stdin.isTTY && colorEnabled) {
     let closed = false
     terminal.once('close', () => { closed = true })
@@ -461,11 +494,13 @@ async function main(): Promise<void> {
   }
   if (stdin.isTTY) terminal.prompt()
 
+  // Readline yields one submitted line at a time. Expand multi-line paste placeholders before dispatch.
   for await (const line of terminal) {
     const input = (pasteInput?.expand(line) ?? line).trim()
     const [command, ...args] = input.split(/\s+/)
 
     try {
+      // Dot commands are local; unrecognized dot commands are never sent as chat messages.
       switch (command) {
         case '':
           break
@@ -549,6 +584,7 @@ async function main(): Promise<void> {
           stdout.write(`Activity ${showActivity ? 'on' : 'off'}.\n`)
           break
         }
+        // Authentication is stored per gateway, and a successful login also selects that gateway.
         case '.login': {
           if (args.length === 0) {
             if (!gateways.length) stdout.write('No saved gateways.\n')
@@ -624,6 +660,7 @@ async function main(): Promise<void> {
           await showSelection()
           break
         }
+        // A session switch changes the local record, then resumes only its matching remote conversation.
         case '.session': {
           const gateway = activeGateway()
           const key = gatewaySessionKey(gateway)
@@ -680,6 +717,7 @@ async function main(): Promise<void> {
           await showSelection()
           break
         }
+        // The primary profile uses the legacy unqualified key; other profiles use distinct keys.
         case '.profile': {
           const gateway = activeGateway()
           const connected = await connection()
@@ -710,6 +748,7 @@ async function main(): Promise<void> {
           await showSelection()
           break
         }
+        // Model lookup and changes are scoped to the current gateway/profile and, when present, session.
         case '.model':
         case '/model': {
           const gateway = activeGateway()
@@ -764,6 +803,7 @@ async function main(): Promise<void> {
               const gateway = activeGateway()
               const connected = await connection()
               const id = await remoteSession(gateway, connected)
+              // /title changes the existing conversation and moves its local lookup rather than starting over.
               if (/^\/[^\s/]+(?:\s|$)/.test(input)) {
               if (command.toLowerCase() === '/title') {
                 const requestedTitle = input.slice(command.length).trim()

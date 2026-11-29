@@ -10,6 +10,7 @@ const defaults = { sessionTitle: 'magenta', command: 'green', activity: 'darkYel
   markdownCode: 'yellow', markdownLink: 'blue', markdownQuote: 'brightBlack' }
 
 export type Colors = Record<keyof typeof defaults, (text: string) => string>
+/** Load user color preferences, creating a default configuration only when none exists. */
 export async function loadColors(dataDir: string, enabled: boolean): Promise<Colors> {
   const path = join(dataDir, 'config.json')
   try {
@@ -21,7 +22,9 @@ export async function loadColors(dataDir: string, enabled: boolean): Promise<Col
   if (!config || typeof config !== 'object' || Array.isArray(config)) throw new Error(`Invalid config file: ${path}`)
   const colors = 'colors' in config ? config.colors : {}
   if (!colors || typeof colors !== 'object' || Array.isArray(colors)) throw new Error(`Invalid colors in ${path}`)
+  // Missing keys retain their defaults, so older configuration files remain usable.
   const configured = colors as Record<string, unknown>
+  // Every formatter honors the caller's terminal/color capability decision.
   function color(key: keyof typeof defaults): (text: string) => string {
     const value = key in configured ? configured[key] : defaults[key]
     if (typeof value !== 'string' || (value !== 'none' && !Object.hasOwn(codes, value))) {

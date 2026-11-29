@@ -24,22 +24,26 @@ export type SlashResult = {
 }
 export type GatewaySession = { sessionId: string; storedId: string; messageCount: number; resumed: boolean; replacedMissing: boolean; title?: string; revision?: number }
 
+/** Narrow untrusted JSON values to plain object-like records before inspecting fields. */
 function object(value: unknown): Record<string, unknown> | undefined {
   return typeof value === 'object' && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : undefined
 }
 
+/** Read titles from both nested and older flat gateway session snapshots. */
 function snapshotTitle(snapshot: Record<string, unknown>): string | undefined {
   const info = object(snapshot.info)
   const title = typeof info?.title === 'string' ? info.title : snapshot.title
   return typeof title === 'string' && title.trim() ? title : undefined
 }
 
+/** Preserve the gateway error code in the error name while exposing its message. */
 function rpcError(value: RpcError): Error {
   const error = new Error(value.message)
   error.name = `Gateway RPC ${value.code}`
   return error
 }
 
+/** Build the authenticated WebSocket URL using either a session token or a one-use ticket. */
 async function connectionUrl(gateway: SavedGateway, auth?: NativeAuth, token?: string): Promise<string> {
   const url = new URL(`${gateway.url}/api/ws`)
   url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:'
@@ -60,6 +64,7 @@ async function connectionUrl(gateway: SavedGateway, auth?: NativeAuth, token?: s
   return url.href
 }
 
+/** Multiplex JSON-RPC requests, gateway events, and session operations over one WebSocket. */
 export class GatewayClient {
   private socket: WebSocket
   private nextId = 1
@@ -75,6 +80,7 @@ export class GatewayClient {
     socket.on('error', error => this.failPending(new Error(`Gateway connection failed: ${error.message}`)))
   }
 
+  /** Open an authenticated socket and check whether the gateway accepts TUI sessions. */
   static async connect(gateway: SavedGateway, auth?: NativeAuth, token?: string): Promise<GatewayClient> {
     const url = await connectionUrl(gateway, auth, token)
     const socket = new WebSocket(url)
@@ -99,6 +105,7 @@ export class GatewayClient {
     }
     const client = new GatewayClient(socket, gateway.profile)
     try {
+      // Older gateways do not implement runtime.describe, so only that missing-method error is tolerated.
       const runtime = object(await client.request('runtime.describe', {}))
       const create = object(runtime?.session_create)
       if (Array.isArray(create?.sources) && !create.sources.includes('tui')) {
@@ -117,6 +124,7 @@ export class GatewayClient {
   get open(): boolean { return this.socket.readyState === WebSocket.OPEN }
   private profileParams(): { profile?: string } { return this.profile ? { profile: this.profile } : {} }
 
+  /** List profiles available to this authenticated gateway connection. */
   async profiles(): Promise<GatewayProfile[]> {
     const result = object(await this.request('profiles.list', { include_sessions: false }))
     if (!Array.isArray(result?.profiles)) throw new Error('Gateway returned an invalid profile list.')
@@ -128,11 +136,13 @@ export class GatewayClient {
     }))
   }
 
+  /** Subscribe to normalized events; the returned function removes the listener. */
   onEvent(listener: (event: GatewayEvent) => void): () => void {
     this.listeners.add(listener)
     return () => this.listeners.delete(listener)
   }
 
+  // Reject all outstanding RPCs and notify turn listeners when the socket becomes unusable.
   private failPending(error: Error): void {
     for (const [id, pending] of this.pending) {
       clearTimeout(pending.timer)
@@ -142,6 +152,7 @@ export class GatewayClient {
     for (const listener of this.listeners) listener({ type: 'connection.closed' })
   }
 
+  // Distinguish unsolicited events, server requests, and replies before dispatching each frame.
   private receive(raw: string): void {
     let message: Record<string, unknown> | undefined
     try { message = object(JSON.parse(raw) as unknown) } catch { return }
@@ -158,6 +169,7 @@ export class GatewayClient {
       }
       return
     }
+    // Interactive server requests are not implemented yet; answer promptly rather than hanging.
     if (typeof message.method === 'string' && 'id' in message) {
       this.socket.send(JSON.stringify({ jsonrpc: '2.0', id: message.id, error: { code: -32601, message: 'Unsupported client request' } }))
       return
@@ -175,6 +187,7 @@ export class GatewayClient {
     }
   }
 
+  /** Send one JSON-RPC request and match its response by ID, with a per-request timeout. */
   request(method: string, params: Record<string, unknown>, timeoutMs = 30_000): Promise<unknown> {
     if (!this.open) return Promise.reject(new Error('Gateway connection is closed.'))
     const id = this.nextId++
@@ -188,6 +201,7 @@ export class GatewayClient {
     })
   }
 
+  /** Resume the saved durable ID when possible, otherwise recover or create a conversation. */
   async session(savedId: string | undefined, title: string): Promise<GatewaySession> {
     let missing = false
     if (savedId) {
@@ -211,6 +225,7 @@ export class GatewayClient {
         missing = true
       }
     }
+    // Legacy records may contain a stale runtime ID. A unique matching TUI title can recover it.
     if (missing) {
       try {
         const listing = object(await this.request('session.list', { title, ...this.profileParams() }))
@@ -233,6 +248,7 @@ export class GatewayClient {
         }
       } catch { /* The old runtime ID cannot always be linked to a stored conversation. */ }
     }
+    // Keep both IDs: future launches use the durable ID, while this connection uses the runtime ID.
     const created = object(await this.request('session.create', { source: 'tui', title, ...this.profileParams() }))
     if (typeof created?.session_id !== 'string') throw new Error('Gateway did not return a session ID.')
     if (typeof created.stored_session_id !== 'string' || !created.stored_session_id) {
@@ -243,6 +259,7 @@ export class GatewayClient {
       revision: typeof created.revision === 'number' ? created.revision : undefined }
   }
 
+  /** Rename a conversation with revision checking, falling back to the legacy title RPC. */
   async renameSession(sessionId: string, storedId: string, title: string, revision?: number): Promise<{ sessionId: string; revision?: number; title: string }> {
     if (revision === undefined) {
       let result: Record<string, unknown> | undefined
@@ -259,6 +276,7 @@ export class GatewayClient {
       }
       return { sessionId, title: result.title }
     }
+    // A conflict means the session changed since our snapshot; refresh its revision and retry once.
     let requestId = randomUUID()
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
@@ -284,17 +302,20 @@ export class GatewayClient {
     throw new Error('Could not rename the session.')
   }
 
+  /** Fetch the title associated with a live gateway session. */
   async sessionTitle(sessionId: string): Promise<string | undefined> {
     const info = object(await this.request('session.info', { session_id: sessionId }))
     return typeof info?.title === 'string' && info.title.trim() ? info.title : undefined
   }
 
+  /** Fetch selectable models for this profile and, when supplied, the active session. */
   async modelOptions(sessionId?: string): Promise<ModelOptions> {
     const result = object(await this.request('model.options', { ...(sessionId ? { session_id: sessionId } : {}), explicit_only: true, ...this.profileParams() }))
     if (!Array.isArray(result?.providers)) throw new Error('Gateway returned an invalid model list.')
     return result as ModelOptions
   }
 
+  /** Combine session metadata with profile and model defaults when individual fields are missing. */
   async currentSelection(sessionId?: string): Promise<CurrentSelection> {
     let info: Record<string, unknown> | undefined
     if (sessionId) {
@@ -328,6 +349,7 @@ export class GatewayClient {
     return selection
   }
 
+  /** Ask the gateway to change this session's model, optionally confirming an expensive choice. */
   async setModel(sessionId: string, provider: string, model: string, confirm = false): Promise<{ deferred?: boolean; confirm_required?: boolean; confirm_message?: string }> {
     const result = object(await this.request('config.set', {
       session_id: sessionId, key: 'model', value: `${model} --provider ${provider} --session`,
@@ -337,9 +359,11 @@ export class GatewayClient {
     return result ?? {}
   }
 
+  /** Upload queued bytes to the submitting session and collect the references needed by the prompt. */
   async stageAttachments(sessionId: string, attachments: Attachment[]): Promise<{ refs: string[]; images: Array<{ path: string; mime: string }> }> {
     const refs: string[] = []
     const images: Array<{ path: string; mime: string }> = []
+    // Image bytes and ordinary files use different RPCs and return different submission metadata.
     for (const item of attachments) {
       const result = object(await this.request(item.image ? 'image.attach_bytes' : 'file.attach', {
         session_id: sessionId, ...this.profileParams(),
@@ -359,6 +383,7 @@ export class GatewayClient {
     return { refs, images }
   }
 
+  /** Execute a slash command, falling back to gateway command dispatch when necessary. */
   async slash(sessionId: string, command: string): Promise<SlashResult> {
     const match = /^\/([^\s/]+)(?:\s+([\s\S]*))?$/.exec(command)
     if (!match) throw new Error('Invalid slash command.')
@@ -376,6 +401,7 @@ export class GatewayClient {
     return result as SlashResult
   }
 
+  /** Submit a turn, forward its streaming events, and resolve when the matching session completes. */
   async submit(sessionId: string, text: string, onDelta: (text: string) => void, onActivity?: (event: GatewayEvent) => void,
     images: Array<{ path: string; mime: string }> = [], onAdmitted?: () => void): Promise<{ text?: string; status?: string; error?: string }> {
     let received = false
@@ -383,6 +409,7 @@ export class GatewayClient {
     let rejectDone!: (error: Error) => void
     const done = new Promise<{ text?: string; status?: string; error?: string }>((resolve, reject) => { resolveDone = resolve; rejectDone = reject })
     const timer = setTimeout(() => rejectDone(new Error('Timed out waiting for the gateway response.')), 30 * 60_000)
+    // Install the listener before admission so fast responses cannot finish before we observe them.
     const off = this.onEvent(event => {
       if (event.type === 'connection.closed') { rejectDone(new Error('Gateway disconnected during the response.')); return }
       if (event.session_id !== sessionId) return
@@ -402,6 +429,7 @@ export class GatewayClient {
     })
     try {
       const params = { session_id: sessionId, text, ...this.profileParams() }
+      // Legacy gateways stage images separately and reject the newer attachments field.
       const admission = (async () => {
         try {
           await this.request('prompt.submit', { ...params, ...(images.length ? { attachments: images } : {}) }, 30 * 60_000)
@@ -412,6 +440,7 @@ export class GatewayClient {
         }
         onAdmitted?.()
       })()
+      // Completion can arrive before the admission reply; both paths mark the attachments admitted.
       await Promise.race([admission, done.then(() => undefined)])
       const result = await done
       onAdmitted?.()
@@ -422,5 +451,6 @@ export class GatewayClient {
     }
   }
 
+  /** Close the socket; its close event rejects outstanding operations. */
   close(): void { this.socket.close() }
 }
