@@ -7,9 +7,9 @@ import { test } from 'node:test'
 import { WebSocketServer } from 'ws'
 import { createStorage } from '../dist/storage.js'
 
-function runClient(dataDir, sessionName, input) {
+function runClient(dataDir, sessionName, input, extraArgs = []) {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, ['dist/index.js', '--configPath', dataDir, '--session', sessionName], {
+    const child = spawn(process.execPath, ['dist/index.js', '--configPath', dataDir, '--session', sessionName, ...extraArgs], {
       cwd: new URL('..', import.meta.url), env: { ...process.env, HERMES_SESSION_TOKEN: 'test-token' }
     })
     let output = ''
@@ -50,6 +50,10 @@ for (const canonical of [true, false]) test(`${canonical ? 'revisioned' : 'legac
       if (request.method === 'runtime.describe') {
         socket.send(JSON.stringify({ jsonrpc: '2.0', id: request.id,
           error: { code: -32601, message: 'unknown method: runtime.describe' } }))
+      } else if (request.method === 'profiles.list') {
+        reply({ profiles: [{ name: 'primary', is_default: true }] })
+      } else if (request.method === 'model.options') {
+        reply({ provider: 'mock', model: 'test-model', providers: [{ slug: 'mock', name: 'Mock', models: ['test-model'] }] })
       } else if (request.method === 'session.create') {
         currentStoredId = `stored-${conversations.size + 1}`
         conversations.set(currentStoredId, { title: request.params.title, revision: 1 })
@@ -187,7 +191,10 @@ test('gateway listing and profile selection persist without mixing conversations
         assert.equal(request.params.profile ?? 'primary', conversation().profile)
         reply({ session_id: runtimeId, stored_session_id: currentStoredId, message_count: 2 })
       } else if (request.method === 'session.info') {
-        reply({ profile_name: conversation().profile, provider: 'mock', model: conversation().profile === 'work' ? 'work-model' : 'main-model' })
+        reply({ profile_name: conversation().profile, provider: 'mock', model: conversation().model ?? (conversation().profile === 'work' ? 'work-model' : 'main-model') })
+      } else if (request.method === 'config.set') {
+        conversation().model = request.params.value.split(' ')[0]
+        reply({})
       } else if (request.method === 'prompt.submit') {
         assert.equal(request.params.profile ?? 'primary', conversation().profile)
         reply({ status: 'streaming' })
@@ -203,6 +210,8 @@ test('gateway listing and profile selection persist without mixing conversations
   try {
     const first = await runClient(dataDir, 'Hermes Thin', '.login\n.status\n.profile\n.model\nhello\n.profile work\n.model\nhello work\n.profile primary\n.model\nhello again\n.profile work\n.exit\n')
     assert.match(first, /Gateways:\n\* test:/)
+    assert.match(first, /Gateway: test\nProfile: primary\nModel: mock:main-model/)
+    assert.match(first, /Using profile work\.\nGateway: test\nProfile: work\nModel: mock:work-model/)
     assert.match(first, /Unknown command: \.status/)
     assert.match(first, /Profiles on test:\n\* primary\n  work/)
     assert.match(first, /Models:\n\* mock:main-model\n  mock:work-model/)
@@ -215,7 +224,7 @@ test('gateway listing and profile selection persist without mixing conversations
     assert.match(second, /Profiles on test:\n  primary\n\* work/)
     assert.match(second, /Models:\n  mock:main-model\n\* mock:work-model/)
     assert.equal(calls.filter(call => call.method === 'session.create').length, 2)
-    assert.equal(calls.filter(call => call.method === 'session.resume').length, 2)
+    assert.equal(calls.filter(call => call.method === 'session.resume').length, 3)
     const activity = await runClient(dataDir, 'Hermes Thin', 'first\n.activity off\nsecond\n.activity on\nthird\n.exit\n')
     assert.equal((activity.match(/\[Reasoning\] considering/g) ?? []).length, 2)
     assert.equal((activity.match(/\[tool.start\] name: skill \| args_text: research/g) ?? []).length, 2)
@@ -224,6 +233,15 @@ test('gateway listing and profile selection persist without mixing conversations
     assert.match(switched, /\* Hermes Thin/)
     assert.match(switched, /Resumed Hermes session \(2 messages\)/)
     assert.equal((await storage.openSession('Hermes Thin')).gatewaySessions[url], 'stored-1')
+    const restored = await runClient(dataDir, 'Hermes Thin', '.profile\n.model\n.exit\n', ['--gateway', 'test', '--profile=work'])
+    assert.match(restored, /Profiles on test:\n  primary\n\* work/)
+    assert.match(restored, /Models:\n  mock:main-model\n\* mock:work-model/)
+    const primary = await runClient(dataDir, 'Hermes Thin', '.profile\n.exit\n', ['--gateway', 'TEST', '--profile', 'primary'])
+    assert.match(primary, /Resumed Hermes session \(2 messages\)/)
+    assert.match(primary, /Profiles on test:\n\* primary\n  work/)
+    assert.equal((await storage.loadGateways())[0].profile, undefined)
+    const changed = await runClient(dataDir, 'Hermes Thin', '.model work-model\n.exit\n')
+    assert.match(changed, /Model set: mock:work-model\nGateway: test\nProfile: primary\nModel: mock:work-model/)
   } finally {
     server.close()
     await rm(dataDir, { recursive: true, force: true })

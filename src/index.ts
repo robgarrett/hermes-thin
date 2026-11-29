@@ -3,7 +3,8 @@ import { clearScreenDown, createInterface, cursorTo, moveCursor } from 'node:rea
 import { stdin, stdout, stderr } from 'node:process'
 import { homedir } from 'node:os'
 import { readFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
+import { existsSync } from 'node:fs'
 import { parseArgs } from './cli.js'
 import { createStorage, gatewaySessionKey, type SavedGateway } from './storage.js'
 import { browserLogin, detectSignIn, refreshNativeAuth, verifyNativeAuth, type NativeAuth } from './auth.js'
@@ -58,7 +59,7 @@ function tokenFor(name: string): string | undefined {
 async function main(): Promise<void> {
   const options = parseArgs(process.argv.slice(2))
   if (options.help) {
-    stdout.write('Usage: hermes-thin [--session "name"] [--configPath path]\n')
+    stdout.write('Usage: hermes-thin [--gateway name] [--profile name] [--session "name"] [--configPath path]\n')
     return
   }
   const storage = createStorage(options.configPath)
@@ -73,6 +74,35 @@ async function main(): Promise<void> {
   let session = await storage.openSession(options.sessionName)
   let gateways = await storage.loadGateways()
   const auths = await storage.loadAuths()
+  if (options.gateway || options.profile !== undefined) {
+    const gateway = options.gateway
+      ? gateways.find(item => item.name.toLowerCase() === options.gateway!.toLowerCase())
+      : gateways.find(item => item.url === session.activeGateway) ?? (gateways.length === 1 ? gateways[0] : undefined)
+    if (!gateway) throw new Error(options.gateway ? `Unknown gateway: ${options.gateway}` : 'Select a saved gateway with --gateway when specifying --profile.')
+    if (options.profile !== undefined) {
+      let profile = options.profile || undefined
+      if (profile && !options.legacyRestore) {
+        let auth = auths[gateway.url]
+        if (gateway.mode === 'browser' && auth?.expiresAt && auth.expiresAt <= Date.now() / 1000 + 60) {
+          auth = await refreshNativeAuth(auth)
+          auths[gateway.url] = auth
+          await storage.saveAuths(auths)
+        }
+        const connected = await GatewayClient.connect(gateway, auth, tokenFor(gateway.name))
+        try {
+          const profiles = await connected.profiles()
+          const selected = profiles.find(item => item.name.toLowerCase() === profile!.toLowerCase())
+          if (!selected) throw new Error(`Unknown profile: ${profile}`)
+          const primary = profiles.find(item => item.isDefault) ?? profiles[0]
+          profile = selected.name === primary?.name ? undefined : selected.name
+        } finally { connected.close() }
+      }
+      gateway.profile = profile
+      await storage.saveGateways(gateways)
+    }
+    session.activeGateway = gateway.url
+    await storage.saveSession(session)
+  }
   for (const [url, title] of Object.entries(session.gatewayTitles ?? {})) {
     if (!title || title === session.name || !session.gatewaySessions?.[url]) continue
     try {
@@ -106,6 +136,10 @@ async function main(): Promise<void> {
   function refreshPrompt(): void {
     promptName = session.gatewayTitles?.[activeSessionKey() ?? ''] ?? session.name
     terminalState.current?.setPrompt(`${colors.sessionTitle(promptName)}>`)
+    const gateway = gateways.find(item => item.url === activeUrl)
+    const entryPath = basename(__dirname) === 'dist' ? join(__dirname, 'index.js') : join(__dirname, '..', 'dist', 'index.js')
+    statusReporter.setSession({ name: session.name, configPath: storage.dataDir, gateway: gateway?.name,
+      profile: gateway?.profile, entryPath: existsSync(entryPath) ? entryPath : '' })
   }
 
   function rememberTitle(sessionKey: string, rawTitle: string): Promise<void> {
@@ -206,6 +240,26 @@ async function main(): Promise<void> {
       stdout.write(`Resumed Hermes session (${remote.messageCount} messages).\n`)
     }
     return remote.sessionId
+  }
+
+  async function showSelection(): Promise<void> {
+    const gateway = gateways.find(item => item.url === activeUrl)
+    if (!gateway) {
+      stdout.write('Gateway: none\nProfile: unavailable\nModel: unavailable\n')
+      return
+    }
+    stdout.write(`Gateway: ${gateway.name}\n`)
+    try {
+      const connected = await connection()
+      const saved = session.gatewaySessions?.[gatewaySessionKey(gateway)]
+      const id = saved ? await remoteSession(gateway, connected) : undefined
+      const selection = await connected.currentSelection(id)
+      stdout.write(`Profile: ${selection.profile ?? gateway.profile ?? 'unknown'}\n`)
+      stdout.write(`Model: ${selection.model ? `${selection.provider ? `${selection.provider}:` : ''}${selection.model}` : 'unknown'}\n`)
+    } catch (error) {
+      stdout.write(`Profile: ${gateway.profile ?? 'unknown'}\nModel: unavailable\n`)
+      stdout.write(`Could not get gateway selection: ${error instanceof Error ? error.message : String(error)}\n`)
+    }
   }
 
   async function selectDefaultSession(): Promise<void> {
@@ -345,11 +399,7 @@ async function main(): Promise<void> {
     stdout.write(`${banner}\nVersion ${buildInfo.version} (c) ${buildInfo.year} Rob Garrett\nType .help for commands.\n\n`)
   }
   showHeader()
-  if (activeSessionKey() && session.gatewaySessions?.[activeSessionKey()!]) {
-    try { await remoteSession(activeGateway(), await connection()) } catch (error) {
-      stdout.write(`Could not resume Hermes session: ${error instanceof Error ? error.message : String(error)}\n`)
-    }
-  }
+  await showSelection()
   const pasteInput = stdin.isTTY ? createPasteInput() : undefined
   const inputStream = pasteInput?.stream ?? stdin
   if (pasteInput) {
@@ -560,6 +610,7 @@ async function main(): Promise<void> {
           }
           if (clientUrl === gatewaySessionKey(gateway)) closeConnection()
           stdout.write(`Authenticated ${gateway.name}: ${gateway.url} (${provider}).\n`)
+          await showSelection()
           break
         }
         case '.use': {
@@ -570,6 +621,7 @@ async function main(): Promise<void> {
           activeUrl = gateway.url
           if (gatewayChanged) await selectDefaultSession()
           stdout.write(`Using ${gateway.name}.\n`)
+          await showSelection()
           break
         }
         case '.session': {
@@ -607,6 +659,7 @@ async function main(): Promise<void> {
           } else {
             stdout.write(`Using new session ${session.name}. Send a message to create its conversation.\n`)
           }
+          await showSelection()
           break
         }
         case '.logout': {
@@ -624,6 +677,7 @@ async function main(): Promise<void> {
             await selectDefaultSession()
           }
           stdout.write(`Forgot ${gateway.name}.\n`)
+          await showSelection()
           break
         }
         case '.profile': {
@@ -646,12 +700,14 @@ async function main(): Promise<void> {
           const selectedProfile = chosen.name === primary.name ? undefined : chosen.name
           if (gateway.profile === selectedProfile) {
             stdout.write(`Already using profile ${chosen.name}.\n`)
+            await showSelection()
             break
           }
           gateway.profile = selectedProfile
           await storage.saveGateways(gateways)
           await selectDefaultSession()
           stdout.write(`Using profile ${chosen.name}.\n`)
+          await showSelection()
           break
         }
         case '.model':
@@ -684,6 +740,7 @@ async function main(): Promise<void> {
           const result = await connected.setModel(id, selected.provider, selected.model, confirm)
           if (result.confirm_required) throw new Error(`${result.confirm_message ?? 'Gateway requires confirmation for this model.'}\nRun .model ${selected.provider}:${selected.model} --confirm to accept.`)
           stdout.write(`Model ${result.deferred ? 'queued' : 'set'}: ${selected.provider}:${selected.model}\n`)
+          await showSelection()
           break
         }
         case '.exit':

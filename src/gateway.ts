@@ -309,7 +309,8 @@ export class GatewayClient {
     if (!selection.profile) {
       try {
         const roster = object(await this.request('profiles.list', { include_sessions: false }))
-        const first = Array.isArray(roster?.profiles) ? object(roster.profiles[0]) : undefined
+        const rows = Array.isArray(roster?.profiles) ? roster.profiles.map(object) : []
+        const first = rows.find(row => row?.is_default === true) ?? rows[0]
         if (typeof first?.name === 'string') selection.profile = first.name
       } catch { /* Older gateways may not expose profiles.list. */ }
     }

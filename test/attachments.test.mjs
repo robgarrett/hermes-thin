@@ -42,6 +42,7 @@ for (const legacy of [false, true]) test(`attachments are submitted on the same 
     calls.push(request)
     const reply = result => socket.send(JSON.stringify({ jsonrpc: '2.0', id: request.id, result }))
     if (request.method === 'runtime.describe') reply({})
+    else if (request.method === 'model.options') reply({ provider: 'mock', model: 'test-model', providers: [] })
     else if (request.method === 'session.create') reply({ session_id: 'runtime', stored_session_id: 'stored' })
     else if (request.method === 'file.attach') {
       if (request.params.name === 'bad.txt') socket.send(JSON.stringify({ jsonrpc: '2.0', id: request.id, error: { code: 4000, message: 'upload rejected' } }))

@@ -46,6 +46,8 @@ Type `.help` for commands. `.login` lists saved gateways, with `*` marking the a
 
 Type a message at the prompt to send it to the active gateway. `.model` lists the available models for the selected gateway and profile and marks the active one with `*`; `.model <model>` switches this chat session to a model. If the same model name appears under multiple providers, use `.model <provider>:<model>`. Model switches are scoped to the active chat session. If the gateway requires confirmation for a model, read its message and rerun the command with `--confirm` to accept.
 
+At startup and after changing gateways, profiles, sessions, or models, the app displays the active gateway, profile, and model. If the gateway is unavailable, it reports the selection information it can determine and shows the connection error.
+
 Use the up and down arrow keys to browse previous entries, including messages and commands, during the current app run. History starts fresh when the app is relaunched.
 
 Press Tab while typing a dot command to complete it. If several commands match, press Tab again to see the choices.
@@ -67,7 +69,7 @@ Use `.download /remote/path/image.png` to save a generated image or other file i
 If the session download endpoint returns 404, the client also tries compatible older gateway file endpoints and, for images, the media endpoint. If every route fails, the error lists their HTTP statuses. The gateway must be able to access the path; a file inside a separate agent container may not be visible to it.
 
 
-The client reports its state using OSC 7501 when running in a terminal, so Herdr Core can show whether Hermes Thin is working, done, waiting for browser sign-in, or encountered an error. In Herdr TUI, it also reports state through the pane socket when `HERDR_PANE_ID` and `HERDR_SOCKET_PATH` are present. Socket errors do not interrupt chat. The client clears its status when it exits.
+The client reports its state using OSC 7501 when running in a terminal, so Herdr Core can show whether Hermes Thin is working, done, waiting for browser sign-in, or encountered an error. In Herdr TUI, it also reports its state and a resume command through the pane socket when `HERDR_ENV`, `HERDR_PANE_ID`, `HERDR_BIN_PATH`, and `HERDR_SOCKET_PATH` are set. The resume command restores the current session, gateway, profile, and data directory after a Herdr server restart; it is updated when the session changes. Herdr requires `node` on `PATH`, the built app to remain in place, and Herdr 0.9.2 or later for resume. Session names or paths containing apostrophes or control characters cannot be used in Herdr resume commands. Environment-supplied gateway tokens must be available again after restart. Socket errors do not interrupt chat, and the client releases the pane on exit.
 
 Switching gateways or profiles selects the `Hermes Thin` session. Its conversation is kept separately for each gateway and profile and resumes when you send a message. Use `.session <name>` to select another session afterward.
 
@@ -114,6 +116,14 @@ For startup options with npm, put them after `--`:
 ```sh
 npm run dev -- --session "work chat" --configPath ~/hermes-thin-data
 ```
+
+Choose a saved gateway and profile at startup, along with a session name:
+
+```sh
+npm start -- --gateway home --profile work --session "My project"
+```
+
+`--gateway <name>` selects a saved gateway by name. `--profile <name>` selects a profile on that gateway, or on the session's active gateway if `--gateway` is omitted. The gateway is contacted to validate a named profile. `--profile=` selects the gateway's primary profile. These options retain the requested session; a saved conversation for that gateway and profile is resumed when available.
 
 ## Build
 
