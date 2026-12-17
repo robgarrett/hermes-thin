@@ -293,6 +293,7 @@ async function main(): Promise<void> {
     const gateway = gateways.find(item => item.url === activeUrl)
     if (!gateway) {
       stdout.write(`Gateway: ${colors.gatewayStatus('none')}\nProfile: ${colors.profileStatus('unavailable')}\nModel: ${colors.modelStatus('unavailable')}\n`)
+      if (gateways.length) stdout.write(`Saved gateways: ${gateways.map(item => item.name).join(', ')}. Use .use <name> to select one.\n`)
       return
     }
     stdout.write(`Gateway: ${colors.gatewayStatus(gateway.name)}\n`)

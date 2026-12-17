@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
+import { createServer } from 'node:http'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -25,6 +26,42 @@ function runClient(dataDir, sessionName, input, extraArgs = []) {
     child.stdin.end(input)
   })
 }
+
+test('saved gateways remain selectable after relaunch and conversation rename', { timeout: 15_000 }, async t => {
+  const dataDir = await mkdtemp(join(tmpdir(), 'hermes-thin-gateways-'))
+  t.after(() => rm(dataDir, { recursive: true, force: true }))
+  const server = createServer((request, response) => {
+    response.setHeader('content-type', 'application/json')
+    if (request.url.endsWith('/api/status')) response.end(JSON.stringify({ auth_providers: ['session-token'] }))
+    else if (request.url.endsWith('/api/auth/me')) response.end(JSON.stringify({ provider: 'session-token' }))
+    else response.writeHead(404).end('{}')
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  t.after(() => new Promise(resolve => server.close(resolve)))
+  const base = `http://127.0.0.1:${server.address().port}`
+
+  const first = await runClient(dataDir, 'Hermes Thin', `.login one ${base}/one\n.login two ${base}/two\n.exit\n`)
+  assert.match(first, /Authenticated one:/)
+  assert.match(first, /Authenticated two:/)
+  const storage = createStorage(dataDir)
+  const session = await storage.openSession('Hermes Thin')
+  session.gatewaySessions = { [`${base}/two`]: 'saved-conversation' }
+  await storage.saveSession(session)
+  await storage.moveGatewaySession(session, 'Renamed', `${base}/two`, 'Renamed')
+
+  const second = await runClient(dataDir, 'Hermes Thin', '.login\n.exit\n')
+  assert.match(second, /Gateway: two\n/)
+  assert.match(second, /Gateways:\n  one:.*\n\* two:/)
+
+  const oldRecord = await storage.openSession('Hermes Thin')
+  delete oldRecord.activeGateway
+  await storage.saveSession(oldRecord)
+  const recovered = await runClient(dataDir, 'Hermes Thin', '.use one\n.exit\n')
+  assert.match(recovered, /Saved gateways: one, two\. Use \.use <name> to select one\./)
+  assert.equal((await storage.openSession('Hermes Thin')).activeGateway, `${base}/one`)
+  const next = await runClient(dataDir, 'Hermes Thin', '.exit\n')
+  assert.match(next, /Gateway: one\n/)
+})
 
 for (const canonical of [true, false]) test(`${canonical ? 'revisioned' : 'legacy'} rename moves the --session lookup`, { timeout: 15_000 }, async () => {
   const dataDir = await mkdtemp(join(tmpdir(), 'hermes-thin-relaunch-'))

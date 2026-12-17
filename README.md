@@ -90,6 +90,8 @@ Add a gateway by URL, or give it a name:
 
 `.login` lists saved gateways, with `*` marking the active one. Use `.use <name>` to select a gateway, `.login <name>` to reauthenticate, and `.logout <name>` to forget it. Logging in also selects the gateway.
 
+Gateway selection is saved per local session. If a session has no selection and multiple gateways are saved, startup lists their names; use `.use <name>` to choose one.
+
 Hermes chooses the sign-in provider or displays its own chooser. The client reads `/api/status` to determine the sign-in flow:
 
 - **Browser sign-in:** A gateway advertising `native_pkce` opens your browser.

@@ -32,11 +32,14 @@ test('moving a session preserves its project only in the matching gateway and pr
   const primary = gatewaySessionKey({ url: 'https://example.test' })
   const work = gatewaySessionKey({ url: 'https://example.test', profile: 'work' })
   const record = await storage.openSession('Old')
+  record.activeGateway = 'https://example.test'
   record.gatewaySessions = { [primary]: 'primary-id', [work]: 'work-id' }
   record.gatewayProjectCwds = { [primary]: '/primary', [work]: '/work' }
   await storage.saveSession(record)
   await storage.moveGatewaySession(record, 'New', work, 'New')
   const old = await storage.openSession('Old'), moved = await storage.openSession('New')
+  assert.equal(old.activeGateway, 'https://example.test')
+  assert.equal(moved.activeGateway, 'https://example.test')
   assert.deepEqual(old.gatewayProjectCwds, { [primary]: '/primary' })
   assert.deepEqual(moved.gatewayProjectCwds, { [work]: '/work' })
   assert.equal(moved.gatewaySessions[work], 'work-id')

@@ -250,7 +250,7 @@ export function createStorage(dataDir: string) {
       delete remainingTitles[gatewayUrl]
       delete remainingProjectCwds[gatewayUrl]
       const source: SessionRecord = {
-        ...record, activeGateway: record.activeGateway === activeGatewayUrl ? undefined : record.activeGateway,
+        ...record,
         gatewaySessions: remainingSessions, gatewayTitles: remainingTitles, gatewayProjectCwds: remainingProjectCwds
       }
       await this.saveSession(moved)
